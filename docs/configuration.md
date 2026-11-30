@@ -1704,6 +1704,550 @@ editing the `conf` file in a text editor. Use the examples as reference.
     </tr>
 </table>
 
+## Low Latency (Apollo-LL)
+
+Smart Quality Auto adapts bitrate, FEC, packet pacing, FPS, resolution and encoder preset to the measured network conditions, favouring latency over visual quality. Audio routing selects where the stream audio plays (client, host speakers or both) and can switch during the stream without interruption. See `APOLLO_LL_PLAN.md` for the design.
+
+### sq_enable
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Enable Smart Quality Auto. When disabled the host never adapts the stream and doesn't advertise the feature.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Range</td>
+        <td colspan="2">enabled|disabled</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            sq_enable = enabled
+            @endcode</td>
+    </tr>
+</table>
+
+### sq_default_mode
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Mode for clients that don't choose one (stock Moonlight/Artemis). `off` keeps the stock behaviour.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            off
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Range</td>
+        <td colspan="2">off|balanced|aggressive</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            sq_default_mode = off
+            @endcode</td>
+    </tr>
+</table>
+
+### sq_allow_client_override
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Let Apollo-LL clients choose the mode (at connection time and during the stream).
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Range</td>
+        <td colspan="2">enabled|disabled</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            sq_allow_client_override = enabled
+            @endcode</td>
+    </tr>
+</table>
+
+### sq_min_bitrate_kbps
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Smart Quality never lowers the encoder bitrate below this value.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            3000
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Range</td>
+        <td colspan="2">500-500000</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            sq_min_bitrate_kbps = 3000
+            @endcode</td>
+    </tr>
+</table>
+
+### sq_max_bitrate_kbps
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Ceiling of the encoder bitrate. 0 uses the bitrate negotiated with the client.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            0
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Range</td>
+        <td colspan="2">0-1000000</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            sq_max_bitrate_kbps = 0
+            @endcode</td>
+    </tr>
+</table>
+
+### sq_min_fps
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Lowest frame rate. FPS is only lowered by integer divisors of the client refresh rate.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            30
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Range</td>
+        <td colspan="2">10-240</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            sq_min_fps = 30
+            @endcode</td>
+    </tr>
+</table>
+
+### sq_min_height
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Lowest encode resolution height. The display (including the virtual display) keeps its resolution; only the encoder scales.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            540
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Range</td>
+        <td colspan="2">240-4320</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            sq_min_height = 540
+            @endcode</td>
+    </tr>
+</table>
+
+### sq_dynamic_resolution
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Allow encode resolution changes. Only used with clients advertising APOLLO_CFF_DYNAMIC_RESOLUTION.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Range</td>
+        <td colspan="2">enabled|disabled</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            sq_dynamic_resolution = enabled
+            @endcode</td>
+    </tr>
+</table>
+
+### sq_dynamic_fec
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Adapt the FEC percentage to random packet loss.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Range</td>
+        <td colspan="2">enabled|disabled</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            sq_dynamic_fec = enabled
+            @endcode</td>
+    </tr>
+</table>
+
+### sq_fec_min
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Minimum FEC percentage used by Smart Quality.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            5
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Range</td>
+        <td colspan="2">0-255</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            sq_fec_min = 5
+            @endcode</td>
+    </tr>
+</table>
+
+### sq_fec_max
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Maximum FEC percentage used by Smart Quality.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            50
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Range</td>
+        <td colspan="2">0-255</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            sq_fec_max = 50
+            @endcode</td>
+    </tr>
+</table>
+
+### sq_adaptive_pacing
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Pace frame bursts at ~1.1x the measured link capacity instead of 800 Mbps.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Range</td>
+        <td colspan="2">enabled|disabled</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            sq_adaptive_pacing = enabled
+            @endcode</td>
+    </tr>
+</table>
+
+### sq_adaptive_preset
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Switch to a faster encoder preset when encoding takes more than half a frame interval.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Range</td>
+        <td colspan="2">enabled|disabled</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            sq_adaptive_preset = enabled
+            @endcode</td>
+    </tr>
+</table>
+
+### sq_log_csv
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Path prefix for a per-session CSV log of every control step. Empty disables logging.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            (empty)
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Range</td>
+        <td colspan="2">path</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            sq_log_csv = 
+            @endcode</td>
+    </tr>
+</table>
+
+### audio_routing
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            `mixer` captures the virtual sink and renders the host speakers itself (seamless route switching, needs a virtual sink). `legacy` keeps the stock behaviour.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            mixer
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Range</td>
+        <td colspan="2">mixer|legacy</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            audio_routing = mixer
+            @endcode</td>
+    </tr>
+</table>
+
+### audio_default_route
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Route when the client doesn't send one. `auto` follows Moonlight's "Play audio on host" option.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            auto
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Range</td>
+        <td colspan="2">auto|both|client|host</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            audio_default_route = auto
+            @endcode</td>
+    </tr>
+</table>
+
+### audio_host_volume
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Software volume of the host speaker path.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            100
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Range</td>
+        <td colspan="2">0-100</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            audio_host_volume = 100
+            @endcode</td>
+    </tr>
+</table>
+
+### audio_host_render_device
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Host speakers to use (device id or name). Empty uses the default device active before streaming.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            (empty)
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Range</td>
+        <td colspan="2">device id or name</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            audio_host_render_device = 
+            @endcode</td>
+    </tr>
+</table>
+
+### audio_host_sync_delay
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Extra delay for the host speakers: 0 = off, -1 = match the client audio latency, > 0 = fixed (ms).
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            0
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Range</td>
+        <td colspan="2">-1-500</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            audio_host_sync_delay = 0
+            @endcode</td>
+    </tr>
+</table>
+
+### audio_virtual_sink_full_volume
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Force the virtual sink to 100 % while streaming and restore its volume afterwards.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Range</td>
+        <td colspan="2">enabled|disabled</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            audio_virtual_sink_full_volume = enabled
+            @endcode</td>
+    </tr>
+</table>
+
 ## Config Files
 
 ### file_apps

@@ -59,6 +59,13 @@
       >
       </audio-video>
 
+      <!-- Low Latency Tab (Apollo-LL) -->
+      <low-latency
+        v-if="currentTab === 'lowlatency'"
+        :config="config"
+        :platform="platform">
+      </low-latency>
+
       <!-- Network Tab -->
       <network
         v-if="currentTab === 'network'"
@@ -109,6 +116,7 @@
   import General from './configs/tabs/General.vue'
   import Inputs from './configs/tabs/Inputs.vue'
   import Network from './configs/tabs/Network.vue'
+  import LowLatency from './configs/tabs/LowLatency.vue'
   import Files from './configs/tabs/Files.vue'
   import Advanced from './configs/tabs/Advanced.vue'
   import AudioVideo from './configs/tabs/AudioVideo.vue'
@@ -123,6 +131,7 @@
       General,
       Inputs,
       Network,
+      LowLatency,
       Files,
       Advanced,
       // They will be accessible via audio-video, container-encoders only.
@@ -213,6 +222,32 @@
               "max_bitrate": 0,
               "minimum_fps_target": 0,
               "isolated_virtual_display_option": "disabled",
+            },
+          },
+          {
+            id: "lowlatency",
+            name: "Low Latency",
+            options: {
+              "sq_enable": "enabled",
+              "sq_default_mode": "off",
+              "sq_allow_client_override": "enabled",
+              "sq_min_bitrate_kbps": 3000,
+              "sq_max_bitrate_kbps": 0,
+              "sq_min_fps": 30,
+              "sq_min_height": 540,
+              "sq_dynamic_resolution": "enabled",
+              "sq_dynamic_fec": "enabled",
+              "sq_fec_min": 5,
+              "sq_fec_max": 50,
+              "sq_adaptive_pacing": "enabled",
+              "sq_adaptive_preset": "enabled",
+              "sq_log_csv": "",
+              "audio_routing": "mixer",
+              "audio_default_route": "auto",
+              "audio_host_volume": 100,
+              "audio_host_render_device": "",
+              "audio_host_sync_delay": 0,
+              "audio_virtual_sink_full_volume": "enabled",
             },
           },
           {
