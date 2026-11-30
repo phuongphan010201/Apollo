@@ -2081,7 +2081,7 @@ Smart Quality Auto adapts bitrate, FEC, packet pacing, FPS, resolution and encod
     <tr>
         <td>Example</td>
         <td colspan="2">@code{}
-            sq_log_csv = 
+            sq_log_csv = C:\logs\apollo-sq
             @endcode</td>
     </tr>
 </table>
@@ -2189,7 +2189,7 @@ Smart Quality Auto adapts bitrate, FEC, packet pacing, FPS, resolution and encod
     <tr>
         <td>Example</td>
         <td colspan="2">@code{}
-            audio_host_render_device = 
+            audio_host_render_device = Speakers (Realtek(R) Audio)
             @endcode</td>
     </tr>
 </table>
