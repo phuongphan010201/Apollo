@@ -160,6 +160,38 @@ namespace config {
     bool auto_capture;
   };
 
+  /**
+   * @brief Smart Quality Auto (Apollo-LL): adapts bitrate/FEC/pacing/FPS/resolution/preset to the network.
+   */
+  struct smart_quality_t {
+    bool enable = true;  ///< Master switch. When disabled the host never advertises APOLLO_FF_SMART_QUALITY.
+    std::string default_mode = "off";  ///< off|balanced|aggressive, used when the client does not ask for a mode
+    bool allow_client_override = true;  ///< Let the client pick the mode (SDP / QUALITY_SET)
+    int min_bitrate_kbps = 3000;  ///< Floor of the encoder bitrate
+    int max_bitrate_kbps = 0;  ///< Ceiling, 0 = what the client negotiated
+    int min_fps = 30;
+    int min_height = 540;
+    bool dynamic_resolution = true;  ///< Only used with clients advertising APOLLO_CFF_DYNAMIC_RESOLUTION
+    bool dynamic_fec = true;
+    int fec_min = 5;
+    int fec_max = 50;
+    bool adaptive_pacing = true;
+    bool adaptive_preset = true;
+    std::string log_csv;  ///< Per-tick CSV log path, empty = disabled
+  };
+
+  /**
+   * @brief Audio routing (Apollo-LL).
+   */
+  struct audio_routing_t {
+    std::string mode = "mixer";  ///< mixer (seamless, needs a virtual sink) | legacy (stock behaviour)
+    std::string default_route = "auto";  ///< auto|both|client|host when the client does not send a route (auto = Moonlight's "play audio on host")
+    int host_volume = 100;  ///< 0-100, software gain of the host speaker path
+    std::string host_render_device;  ///< Empty = default device that was active before streaming
+    int host_sync_delay_ms = 0;  ///< 0 = off, -1 = auto (match the client latency), > 0 = fixed delay
+    bool virtual_sink_full_volume = true;  ///< Force the virtual sink to 100 % while streaming
+  };
+
   constexpr int ENCRYPTION_MODE_NEVER = 0;  // Never use video encryption, even if the client supports it
   constexpr int ENCRYPTION_MODE_OPPORTUNISTIC = 1;  // Use video encryption if available, but stream without it if not supported
   constexpr int ENCRYPTION_MODE_MANDATORY = 2;  // Always use video encryption and refuse clients that can't encrypt
@@ -293,6 +325,8 @@ namespace config {
   extern video_t video;
   extern audio_t audio;
   extern stream_t stream;
+  extern smart_quality_t smart_quality;
+  extern audio_routing_t audio_routing;
   extern nvhttp_t nvhttp;
   extern input_t input;
   extern sunshine_t sunshine;

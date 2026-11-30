@@ -5,6 +5,7 @@
 #define BOOST_BIND_GLOBAL_PLACEHOLDERS
 
 extern "C" {
+#include <moonlight-common-c/src/ApolloExt.h>
 #include <moonlight-common-c/src/Limelight-internal.h>
 #include <moonlight-common-c/src/Rtsp.h>
 }
@@ -22,6 +23,7 @@ extern "C" {
 #include <boost/bind.hpp>
 
 // local includes
+#include "audio.h"
 #include "config.h"
 #include "globals.h"
 #include "input.h"
@@ -790,6 +792,21 @@ namespace rtsp_stream {
     // Tell the client about our supported features
     ss << "a=x-ss-general.featureFlags:" << (uint32_t) platf::get_capabilities() << std::endl;
 
+    // Apollo-LL extensions. Stock clients ignore unknown SDP attributes.
+    {
+      uint32_t apollo_flags = APOLLO_FF_TIME_SYNC;
+      if (config::smart_quality.enable) {
+        apollo_flags |= APOLLO_FF_SMART_QUALITY;
+      }
+      if (config::audio.stream) {
+        apollo_flags |= APOLLO_FF_AUDIO_ROUTING;
+        if (audio::is_seamless_routing_available()) {
+          apollo_flags |= APOLLO_FF_AUDIO_SEAMLESS;
+        }
+      }
+      ss << "a=" APOLLO_SDP_HOST_FLAGS ":" << apollo_flags << std::endl;
+    }
+
     // Always request new control stream encryption if the client supports it
     uint32_t encryption_flags_supported = SS_ENC_CONTROL_V2 | SS_ENC_AUDIO;
     uint32_t encryption_flags_requested = SS_ENC_CONTROL_V2;
@@ -982,6 +999,12 @@ namespace rtsp_stream {
     args.try_emplace("x-nv-vqos[0].qosTrafficType"sv, "5"sv);
     args.try_emplace("x-nv-aqos.qosTrafficType"sv, "4"sv);
     args.try_emplace("x-ml-video.configuredBitrateKbps"sv, "0"sv);
+    args.try_emplace(APOLLO_SDP_CLIENT_FLAGS ""sv, "0"sv);
+    args.try_emplace(APOLLO_SDP_QUALITY_MODE ""sv, "255"sv);
+    args.try_emplace(APOLLO_SDP_QUALITY_MIN_FPS ""sv, "0"sv);
+    args.try_emplace(APOLLO_SDP_QUALITY_MIN_HEIGHT ""sv, "0"sv);
+    args.try_emplace(APOLLO_SDP_AUDIO_ROUTE ""sv, "255"sv);
+    args.try_emplace(APOLLO_SDP_AUDIO_HOST_VOLUME ""sv, "-1"sv);
     args.try_emplace("x-ss-general.encryptionEnabled"sv, "0"sv);
     args.try_emplace("x-ss-video[0].chromaSamplingType"sv, "0"sv);
     args.try_emplace("x-ss-video[0].intraRefresh"sv, "0"sv);
@@ -1002,6 +1025,14 @@ namespace rtsp_stream {
       config.packetsize = util::from_view(args.at("x-nv-video[0].packetSize"sv));
       config.minRequiredFecPackets = util::from_view(args.at("x-nv-vqos[0].fec.minRequiredFecPackets"sv));
       config.mlFeatureFlags = util::from_view(args.at("x-ml-general.featureFlags"sv));
+
+      // Apollo-LL client capabilities and preferences
+      config.apolloClientFlags = (uint32_t) util::from_view(args.at(APOLLO_SDP_CLIENT_FLAGS ""sv));
+      config.qualityMode = (int) util::from_view(args.at(APOLLO_SDP_QUALITY_MODE ""sv));
+      config.qualityMinFps = (int) util::from_view(args.at(APOLLO_SDP_QUALITY_MIN_FPS ""sv));
+      config.qualityMinHeight = (int) util::from_view(args.at(APOLLO_SDP_QUALITY_MIN_HEIGHT ""sv));
+      config.audioRoute = (int) util::from_view(args.at(APOLLO_SDP_AUDIO_ROUTE ""sv));
+      config.audioHostVolume = (int) util::from_view(args.at(APOLLO_SDP_AUDIO_HOST_VOLUME ""sv));
       config.audioQosType = util::from_view(args.at("x-nv-aqos.qosTrafficType"sv));
       config.videoQosType = util::from_view(args.at("x-nv-vqos[0].qosTrafficType"sv));
       config.encryptionFlagsEnabled = util::from_view(args.at("x-ss-general.encryptionEnabled"sv));

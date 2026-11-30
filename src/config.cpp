@@ -527,6 +527,9 @@ namespace config {
     true, // auto_capture
   };
 
+  smart_quality_t smart_quality {};
+  audio_routing_t audio_routing {};
+
   stream_t stream {
     10s,  // ping_timeout
 
@@ -1245,6 +1248,33 @@ namespace config {
 
     path_f(vars, "file_apps", stream.file_apps);
     int_between_f(vars, "fec_percentage", stream.fec_percentage, {1, 255});
+
+    // Smart Quality Auto (Apollo-LL)
+    bool_f(vars, "sq_enable", smart_quality.enable);
+    string_restricted_f(vars, "sq_default_mode", smart_quality.default_mode, {"off"sv, "balanced"sv, "aggressive"sv});
+    bool_f(vars, "sq_allow_client_override", smart_quality.allow_client_override);
+    int_between_f(vars, "sq_min_bitrate_kbps", smart_quality.min_bitrate_kbps, {500, 500000});
+    int_between_f(vars, "sq_max_bitrate_kbps", smart_quality.max_bitrate_kbps, {0, 1000000});
+    int_between_f(vars, "sq_min_fps", smart_quality.min_fps, {10, 240});
+    int_between_f(vars, "sq_min_height", smart_quality.min_height, {240, 4320});
+    bool_f(vars, "sq_dynamic_resolution", smart_quality.dynamic_resolution);
+    bool_f(vars, "sq_dynamic_fec", smart_quality.dynamic_fec);
+    int_between_f(vars, "sq_fec_min", smart_quality.fec_min, {0, 255});
+    int_between_f(vars, "sq_fec_max", smart_quality.fec_max, {0, 255});
+    bool_f(vars, "sq_adaptive_pacing", smart_quality.adaptive_pacing);
+    bool_f(vars, "sq_adaptive_preset", smart_quality.adaptive_preset);
+    path_f(vars, "sq_log_csv", smart_quality.log_csv);
+    if (smart_quality.fec_max < smart_quality.fec_min) {
+      smart_quality.fec_max = smart_quality.fec_min;
+    }
+
+    // Audio routing (Apollo-LL)
+    string_restricted_f(vars, "audio_routing", audio_routing.mode, {"mixer"sv, "legacy"sv});
+    string_restricted_f(vars, "audio_default_route", audio_routing.default_route, {"auto"sv, "both"sv, "client"sv, "host"sv});
+    int_between_f(vars, "audio_host_volume", audio_routing.host_volume, {0, 100});
+    string_f(vars, "audio_host_render_device", audio_routing.host_render_device);
+    int_between_f(vars, "audio_host_sync_delay", audio_routing.host_sync_delay_ms, {-1, 500});
+    bool_f(vars, "audio_virtual_sink_full_volume", audio_routing.virtual_sink_full_volume);
 
     map_int_int_f(vars, "keybindings"s, input.keybindings);
 

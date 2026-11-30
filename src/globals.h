@@ -55,6 +55,9 @@ namespace mail {
   MAIL(invalidate_ref_frames);
   MAIL(gamepad_feedback);
   MAIL(hdr);
+  MAIL(quality_rate);  ///< Smart Quality: change bitrate/FPS on the fly (quality::rate_cmd_t)
+  MAIL(quality_reinit);  ///< Smart Quality: recreate the encoder (quality::reinit_cmd_t)
+  MAIL(audio_route);  ///< Audio routing change (audio::route_cmd_t)
 #undef MAIL
 
 }  // namespace mail

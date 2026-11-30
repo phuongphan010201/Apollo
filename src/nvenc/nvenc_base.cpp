@@ -6,6 +6,7 @@
 #include "nvenc_base.h"
 
 // standard includes
+#include <algorithm>
 #include <format>
 
 // local includes
@@ -213,7 +214,9 @@ namespace nvenc {
 
     encoder_params.rfi = get_encoder_cap(NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION);
 
-    init_params.presetGUID = quality_preset_guid_from_number(config.quality_preset);
+    // Smart Quality may pick a per-session preset (1 = P1 fastest .. 7 = P7)
+    const int quality_preset = client_config.sqPresetOverride >= 1 ? std::clamp(client_config.sqPresetOverride, 1, 7) : config.quality_preset;
+    init_params.presetGUID = quality_preset_guid_from_number(quality_preset);
     init_params.tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
     init_params.enablePTD = 1;
     init_params.enableEncodeAsync = async_event_handle ? 1 : 0;
@@ -385,6 +388,13 @@ namespace nvenc {
       BOOST_LOG(error) << "NvEnc: NvEncInitializeEncoder() failed: " << last_nvenc_error_string;
       return false;
     }
+
+    // Keep the parameters around so Smart Quality can reconfigure the rate control on the fly
+    saved_enc_config = enc_config;
+    saved_init_params = init_params;
+    saved_init_params.encodeConfig = &saved_enc_config;
+    saved_vbv_percentage_increase = config.vbv_percentage_increase;
+    saved_custom_vbv = get_encoder_cap(NV_ENC_CAPS_SUPPORT_CUSTOM_VBV_BUF_SIZE);
 
     if (async_event_handle) {
       NV_ENC_EVENT_PARAMS event_params = {min_struct_version(NV_ENC_EVENT_PARAMS_VER)};
@@ -606,6 +616,46 @@ namespace nvenc {
       }
     }
 
+    return true;
+  }
+
+  bool nvenc_base::reconfigure_rate(uint32_t bitrate_kbps, uint32_t framerate) {
+    if (!encoder || bitrate_kbps == 0 || framerate == 0) {
+      return false;
+    }
+
+    // Work on copies: if the driver rejects the change, the saved state stays consistent
+    NV_ENC_CONFIG enc_config = saved_enc_config;
+    NV_ENC_INITIALIZE_PARAMS init_params = saved_init_params;
+
+    enc_config.rcParams.averageBitRate = bitrate_kbps * 1000;
+    if (saved_custom_vbv) {
+      // Keep the single-frame VBV (lowest latency) for the new bitrate/framerate
+      auto vbv = bitrate_kbps * 1000 / framerate;
+      if (saved_vbv_percentage_increase > 0) {
+        vbv += vbv * saved_vbv_percentage_increase / 100;
+      }
+      enc_config.rcParams.vbvBufferSize = vbv;
+      enc_config.rcParams.vbvInitialDelay = vbv;
+    }
+    init_params.frameRateNum = framerate;
+    init_params.frameRateDen = 1;
+    init_params.encodeConfig = &enc_config;
+
+    NV_ENC_RECONFIGURE_PARAMS reconfigure_params = {min_struct_version(NV_ENC_RECONFIGURE_PARAMS_VER)};
+    reconfigure_params.reInitEncodeParams = init_params;
+    reconfigure_params.resetEncoder = 0;  // Keep the DPB: reference frame invalidation keeps working
+    reconfigure_params.forceIDR = 0;  // No IDR frame, the change applies from the next frame
+
+    if (nvenc_failed(nvenc->nvEncReconfigureEncoder(encoder, &reconfigure_params))) {
+      BOOST_LOG(warning) << "NvEnc: NvEncReconfigureEncoder() failed: " << last_nvenc_error_string;
+      return false;
+    }
+
+    saved_enc_config = enc_config;
+    saved_init_params = init_params;
+    saved_init_params.encodeConfig = &saved_enc_config;
+    BOOST_LOG(debug) << "NvEnc: reconfigured rate control to " << bitrate_kbps << " kbps @ " << framerate << " fps";
     return true;
   }
 

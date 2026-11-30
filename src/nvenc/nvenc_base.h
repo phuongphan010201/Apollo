@@ -69,6 +69,16 @@ namespace nvenc {
      */
     bool invalidate_ref_frames(uint64_t first_frame, uint64_t last_frame);
 
+    /**
+     * @brief Change the rate control target without recreating the encoder (Smart Quality).
+     *        Uses `nvEncReconfigureEncoder()` without encoder reset and without forced IDR,
+     *        so the change is invisible to the client and RFI state is preserved.
+     * @param bitrate_kbps New average bitrate.
+     * @param framerate New frame rate used for the per-frame bit budget and VBV size.
+     * @return `true` on success, `false` if the driver rejected the change.
+     */
+    bool reconfigure_rate(uint32_t bitrate_kbps, uint32_t framerate);
+
   protected:
     /**
      * @brief Required. Used for loading NvEnc library and setting `nvenc` variable with `NvEncodeAPICreateInstance()`.
@@ -142,6 +152,12 @@ namespace nvenc {
 
   private:
     NV_ENC_OUTPUT_PTR output_bitstream = nullptr;
+
+    // Parameters used by nvEncInitializeEncoder(), kept for reconfigure_rate()
+    NV_ENC_CONFIG saved_enc_config = {};
+    NV_ENC_INITIALIZE_PARAMS saved_init_params = {};
+    int saved_vbv_percentage_increase = 0;
+    bool saved_custom_vbv = false;
     uint32_t minimum_api_version = 0;
 
     struct {

@@ -10,6 +10,7 @@
 
 // local includes
 #include "audio.h"
+#include "audio_router.h"
 #include "config.h"
 #include "globals.h"
 #include "logging.h"
@@ -166,8 +167,28 @@ namespace audio {
       sink = &config::audio.sink;
     }
 
+    // Apollo-LL mixer mode: always capture the virtual sink and play the host speakers ourselves,
+    // so the route (client / host / both) can change without touching the capture device.
+    std::string host_render_device;
+    if (config::audio_routing.mode == "mixer"sv && ref->sink.null && control->supports_host_render()) {
+      if (!config::audio_routing.host_render_device.empty()) {
+        host_render_device = config::audio_routing.host_render_device;
+      } else if (!config::audio.sink.empty()) {
+        host_render_device = config::audio.sink;
+      } else {
+        host_render_device = ref->sink.host;
+      }
+
+      // Never render into the virtual sink itself: that would be a feedback loop
+      if (ref->sink.null->stereo.ends_with(host_render_device)) {
+        BOOST_LOG(warning) << "Audio routing: the default device is the virtual sink, host speakers disabled"sv;
+        host_render_device.clear();
+      }
+    }
+    const bool mixer = !host_render_device.empty();
+
     // Prefer the virtual sink if host playback is disabled or there's no other sink
-    if (ref->sink.null && (!config.flags[config_t::HOST_AUDIO] || sink->empty())) {
+    if (ref->sink.null && (mixer || !config.flags[config_t::HOST_AUDIO] || sink->empty())) {
       auto &null = *ref->sink.null;
       switch (stream.channelCount) {
         case 2:
@@ -183,6 +204,9 @@ namespace audio {
     }
 
     BOOST_LOG(info) << "Selected audio sink: "sv << *sink;
+    if (mixer) {
+      BOOST_LOG(info) << "Audio routing: mixer mode, host speakers rendered on "sv << host_render_device;
+    }
 
     // Only the first to start a session may change the default sink
     if (!ref->sink_flag->exchange(true, std::memory_order_acquire)) {
@@ -204,6 +228,30 @@ namespace audio {
     // Audio is initialized, so we don't want to print the failure message
     init_failure_fg.disable();
 
+    // Apollo-LL host speaker path (first session only, the sink is shared)
+    std::unique_ptr<platf::host_render_t> host_render;
+    std::unique_ptr<platf::deinit_t> sink_volume_guard;
+    const bool render_owner = mixer && !ref->host_render_flag->exchange(true);
+    if (render_owner) {
+      host_render = control->host_renderer(host_render_device, stream.channelCount, stream.sampleRate);
+      if (!host_render) {
+        BOOST_LOG(warning) << "Audio routing: couldn't open the host speakers, only the client will play audio"sv;
+      }
+      if (config::audio_routing.virtual_sink_full_volume) {
+        sink_volume_guard = control->normalize_sink_volume(*sink);
+      }
+    }
+    router().reset_dsp();
+    router().set_output_status(mixer, host_render != nullptr, host_render ? host_render->latency_ms() : 0);
+    auto render_guard = util::fail_guard([&]() {
+      if (render_owner) {
+        host_render.reset();
+        sink_volume_guard.reset();
+        router().set_output_status(false, false, 0);
+        ref->host_render_flag->store(false);
+      }
+    });
+
     // Capture takes place on this thread
     platf::adjust_thread_priority(platf::thread_priority_e::critical);
 
@@ -218,6 +266,7 @@ namespace audio {
     });
 
     int samples_per_frame = frame_size * stream.channelCount;
+    int blocks_since_status = 0;
 
     while (!shutdown_event->peek()) {
       std::vector<float> sample_buffer;
@@ -244,6 +293,18 @@ namespace audio {
           continue;
         default:
           return;
+      }
+
+      // Split off the host speaker path before handing the block to the Opus encoder
+      if (host_render) {
+        router().process(sample_buffer.data(), frame_size, stream.channelCount, stream.sampleRate, [&](const float *data, std::size_t frames) {
+          host_render->push(data, frames);
+        });
+
+        if (++blocks_since_status >= 100) {
+          blocks_since_status = 0;
+          router().set_output_status(true, host_render->active(), host_render->latency_ms());
+        }
       }
 
       samples->raise(std::move(sample_buffer));
@@ -287,6 +348,7 @@ namespace audio {
     });
 
     ctx.sink_flag = std::make_unique<std::atomic_bool>(false);
+    ctx.host_render_flag = std::make_unique<std::atomic_bool>(false);
 
     // The default sink has not been replaced yet.
     ctx.restore_sink = false;
@@ -320,6 +382,15 @@ namespace audio {
       // Best effort, it's allowed to fail
       ctx.control->set_sink(sink);
     }
+  }
+
+  bool is_seamless_routing_available() {
+    if (config::audio_routing.mode != "mixer"sv) {
+      return false;
+    }
+
+    auto ref = get_audio_ctx_ref();
+    return ref && ref->control && ref->sink.null && ref->control->supports_host_render();
   }
 
   void apply_surround_params(opus_stream_config_t &stream, const stream_params_t &params) {

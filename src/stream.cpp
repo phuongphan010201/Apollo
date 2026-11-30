@@ -4,6 +4,7 @@
  */
 
 // standard includes
+#include <cstring>
 #include <fstream>
 #include <future>
 #include <queue>
@@ -14,6 +15,7 @@
 
 extern "C" {
   // clang-format off
+#include <moonlight-common-c/src/ApolloExt.h>
 #include <moonlight-common-c/src/Limelight-internal.h>
 #include "rswrapper.h"
   // clang-format on
@@ -34,6 +36,9 @@ extern "C" {
 #include "system_tray.h"
 #include "thread_safe.h"
 #include "utility.h"
+#include "audio_router.h"
+#include "quality/network_monitor.h"
+#include "quality/quality_controller.h"
 
 #define IDX_START_A 0
 #define IDX_START_B 1
@@ -75,6 +80,11 @@ static const short packetTypes[] = {
   0x3002,  // File transfer nonce request (Apollo protocol extension)
   0x5503,  // Set Adaptive triggers (Sunshine protocol extension)
 };
+
+// Client -> host per-frame FEC status sent by every Moonlight client talking to a Sunshine host
+// (moonlight-common-c Video.h SS_FRAME_FEC_PTYPE). Same value as the host -> client "Set RGB LED"
+// message, but the direction differs, so there is no ambiguity on the receive path.
+static constexpr std::uint16_t SS_FRAME_FEC_STATUS_PTYPE = 0x5502;
 
 namespace asio = boost::asio;
 namespace sys = boost::system;
@@ -303,8 +313,8 @@ namespace stream {
       _map_type_cb.emplace(type, std::move(cb));
     }
 
-    int send(const std::string_view &payload, net::peer_t peer) {
-      auto packet = enet_packet_create(payload.data(), payload.size(), ENET_PACKET_FLAG_RELIABLE);
+    int send(const std::string_view &payload, net::peer_t peer, enet_uint32 flags = ENET_PACKET_FLAG_RELIABLE) {
+      auto packet = enet_packet_create(payload.data(), payload.size(), flags);
       if (enet_peer_send(peer, 0, packet)) {
         enet_packet_destroy(packet);
 
@@ -393,6 +403,10 @@ namespace stream {
 
       audio_fec_packet_t fec_packet;
       std::unique_ptr<platf::deinit_t> qos;
+
+      // Apollo-LL lip-sync: capture time of audio RTP timestamp 0 on the video RTP clock (us), -1 = unknown
+      std::atomic<int64_t> ts0_video_us {-1};
+      bool route_state_sent = false;
     } audio;
 
     struct {
@@ -423,7 +437,32 @@ namespace stream {
     safe::signal_t controlEnd;
 
     std::atomic<session::state_e> state;
+
+    /**
+     * Smart Quality Auto (Apollo-LL). `controller` is null when the feature is unavailable for this
+     * session; the broadcast thread then keeps the stock FEC percentage and pacing.
+     */
+    struct {
+      std::unique_ptr<quality::network_monitor_t> monitor;  // Thread safe (video + control threads)
+      std::unique_ptr<quality::controller_t> controller;  // Control thread only
+      std::atomic<int> fec_percentage {20};
+      std::atomic<int> pacing_mbps {800};
+      std::chrono::steady_clock::time_point last_tick {};
+      std::chrono::steady_clock::time_point last_state_sent {};
+      safe::mail_raw_t::event_t<quality::rate_cmd_t> rate_events;
+      safe::mail_raw_t::event_t<quality::reinit_cmd_t> reinit_events;
+      std::unique_ptr<std::ofstream> csv;
+      bool ping_interval_set = false;
+    } quality;
   };
+
+  // Video RTP clock origin, shared with the control thread for TIME_SYNC replies
+  static std::atomic<std::chrono::steady_clock::rep> video_epoch_ticks {0};
+
+  static uint64_t video_clock_us(std::chrono::steady_clock::time_point t) {
+    const auto epoch = std::chrono::steady_clock::time_point {std::chrono::steady_clock::duration {video_epoch_ticks.load(std::memory_order_relaxed)}};
+    return (uint64_t) std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::microseconds>(t - epoch).count());
+  }
 
   /**
    * First part of cipher must be struct of type control_encrypted_t
@@ -927,6 +966,174 @@ namespace stream {
     return 0;
   }
 
+  /**
+   * @brief Send an Apollo-LL extension message on the control stream (control thread only).
+   * @param reliable `false` for timing sensitive messages (TIME_SYNC) that must not be retransmitted.
+   */
+  int send_apollo_msg(session_t *session, std::uint16_t type, const void *body, std::size_t size, bool reliable = true) {
+    if (!session->control.peer) {
+      return -1;
+    }
+
+    constexpr std::size_t max_body = 128;
+    if (size > max_body) {
+      return -1;
+    }
+
+    std::array<std::uint8_t, sizeof(control_header_v2) + max_body> plaintext_buf {};
+    auto header = (control_header_v2 *) plaintext_buf.data();
+    header->type = type;
+    header->payloadLength = (std::uint16_t) size;
+    std::memcpy(header->payload(), body, size);
+    std::string_view plaintext {(char *) plaintext_buf.data(), sizeof(control_header_v2) + size};
+
+    std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(plaintext_buf)) + crypto::cipher::tag_size> encrypted_payload;
+    auto payload = encode_control(session, plaintext, encrypted_payload);
+    const enet_uint32 flags = reliable ? ENET_PACKET_FLAG_RELIABLE : ENET_PACKET_FLAG_UNSEQUENCED;
+    if (session->broadcast_ref->control_server.send(payload, session->control.peer, flags)) {
+      BOOST_LOG(warning) << "Couldn't send Apollo control message "sv << util::hex(type).to_string_view();
+      return -1;
+    }
+    return 0;
+  }
+
+  void send_quality_state(session_t *session) {
+    auto &q = session->quality;
+    if (!q.controller || !(session->config.apolloClientFlags & APOLLO_CFF_QUALITY_STATE)) {
+      return;
+    }
+
+    const auto st = q.controller->state();
+    APOLLO_QUALITY_STATE msg {};
+    msg.version = APOLLO_EXT_VERSION;
+    msg.mode = (std::uint8_t) st.mode;
+    msg.reason = (std::uint8_t) st.reason;
+    msg.fecPercent = (std::uint8_t) std::clamp(st.fec_percent, 0, 255);
+    msg.targetVideoKbps = (std::uint32_t) st.video_kbps;
+    msg.wireKbps = (std::uint32_t) st.wire_kbps;
+    msg.capacityEstKbps = (std::uint32_t) st.capacity_kbps;
+    msg.encodeWidth = (std::uint16_t) st.width;
+    msg.encodeHeight = (std::uint16_t) st.height;
+    msg.fps = (std::uint16_t) st.fps;
+    msg.rung = (std::uint16_t) st.rung;
+    msg.presetLevel = (std::uint8_t) st.preset;
+    msg.flags = st.using_client_reports ? APOLLO_QUALITY_STATE_FLAG_CLIENT_REPORTS : 0;
+    msg.hostLossPermille = (std::uint16_t) std::clamp(st.loss_pre_fec * 1000.0, 0.0, 1000.0);
+    msg.hostEncodeMsP95x10 = (std::uint16_t) std::clamp(st.processing_ms_p95 * 10.0, 0.0, 65535.0);
+    msg.queueDelayMsx10 = (std::uint16_t) std::clamp(st.q_delay_ms * 10.0, 0.0, 65535.0);
+
+    if (send_apollo_msg(session, APOLLO_PTYPE_QUALITY_STATE, &msg, sizeof(msg)) == 0) {
+      q.last_state_sent = std::chrono::steady_clock::now();
+    }
+  }
+
+  /**
+   * @brief Run one Smart Quality control step (control thread, ~10 Hz).
+   */
+  void quality_tick(session_t *session, std::chrono::steady_clock::time_point now) {
+    auto &q = session->quality;
+    if (!q.controller || !session->control.peer) {
+      return;
+    }
+
+    if (!q.ping_interval_set) {
+      // ENet only refreshes the host side RTT when the host sends reliable data. Ping every 100 ms
+      // so the RTT stays fresh even for stock clients that never send NET_REPORT.
+      enet_peer_ping_interval(session->control.peer, 100);
+      q.ping_interval_set = true;
+    }
+
+    if (now - q.last_tick < 100ms) {
+      return;
+    }
+    q.last_tick = now;
+
+    // ENet is not thread safe: the peer is only read from the control thread
+    q.monitor->on_rtt(session->control.peer->roundTripTime, session->control.peer->roundTripTimeVariance, now);
+
+    const auto window = q.monitor->aggregate(now);
+    const auto d = q.controller->tick(window, now);
+
+    q.fec_percentage.store(d.fec_percent, std::memory_order_relaxed);
+    q.pacing_mbps.store(d.pacing_mbps, std::memory_order_relaxed);
+
+    if (d.reinit) {
+      BOOST_LOG(info) << "Smart Quality ["sv << quality::to_string(q.controller->mode()) << "]: encoder -> "sv
+                      << d.reinit->width << 'x' << d.reinit->height << '@' << d.reinit->fps << ", "sv
+                      << d.reinit->video_kbps << " kbps, preset "sv << d.reinit->preset
+                      << " (reason: "sv << quality::to_string(q.controller->state().reason) << ')';
+      q.reinit_events->raise(*d.reinit);
+    } else if (d.rate) {
+      BOOST_LOG(debug) << "Smart Quality ["sv << quality::to_string(q.controller->mode()) << "]: "sv
+                       << d.rate->video_kbps << " kbps @ "sv << d.rate->fps << " fps, FEC "sv << d.fec_percent
+                       << "%, q-delay "sv << window.q_delay_ms << " ms, loss "sv << window.loss_pre_fec * 100 << '%';
+      q.rate_events->raise(*d.rate);
+    }
+
+    if (q.csv) {
+      const auto st = q.controller->state();
+      *q.csv << std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() << ','
+             << quality::to_string(st.mode) << ',' << quality::to_string(st.reason) << ','
+             << window.rtt_ms << ',' << window.q_delay_ms << ',' << window.owd_slope_us_per_s << ','
+             << window.loss_pre_fec << ',' << window.frames_unrecoverable << ',' << window.sent_kbps << ','
+             << window.goodput_kbps << ',' << window.capacity_kbps << ',' << st.wire_kbps << ',' << st.video_kbps << ','
+             << st.fec_percent << ',' << st.pacing_mbps << ',' << st.width << ',' << st.height << ',' << st.fps << ','
+             << st.preset << ',' << window.processing_ms_p95 << ',' << window.send_blocked_ms_max << '\n';
+    }
+
+    if (d.state_changed || now - q.last_state_sent >= 1s) {
+      send_quality_state(session);
+    }
+  }
+
+  /**
+   * @brief Tell an Apollo-LL client which audio route is effective (and the A/V clock mapping).
+   */
+  void send_audio_route_state(session_t *session, bool route_rejected = false) {
+    if (!(session->config.apolloClientFlags & APOLLO_CFF_AUDIO_ROUTE)) {
+      return;
+    }
+
+    const auto st = audio::router().status();
+    APOLLO_AUDIO_ROUTE_STATE msg {};
+    msg.version = APOLLO_EXT_VERSION;
+    msg.route = (std::uint8_t) st.route;
+    msg.hostVolume = (std::uint8_t) st.host_volume;
+    msg.flags = (st.mixer_active ? APOLLO_AUDIO_ROUTE_FLAG_MIXER : 0) |
+                (st.host_render_active ? APOLLO_AUDIO_ROUTE_FLAG_HOST_RENDER : 0) |
+                (route_rejected ? APOLLO_AUDIO_ROUTE_FLAG_ROUTE_UNSUPPORTED : 0);
+    msg.hostRenderLatencyMs = (std::uint16_t) std::clamp(st.host_render_latency_ms, 0, 65535);
+    msg.hostDelayMs = (std::int16_t) st.host_delay_ms;
+    msg.audioTs0VideoUs = session->audio.ts0_video_us.load(std::memory_order_relaxed);
+    if (send_apollo_msg(session, APOLLO_PTYPE_AUDIO_ROUTE_STATE, &msg, sizeof(msg)) == 0) {
+      session->audio.route_state_sent = true;
+    }
+  }
+
+  /**
+   * @brief Apply an audio route request.
+   * @param host_delay_ms -1 = auto (match the client latency), 0 = off, > 0 = fixed.
+   * @return `false` if the route can't be honoured (client-only without the mixer).
+   */
+  bool apply_audio_route(int route, int host_volume, int host_delay_ms, int client_latency_ms) {
+    if (route < APOLLO_AUDIO_ROUTE_BOTH || route > APOLLO_AUDIO_ROUTE_HOST) {
+      return false;
+    }
+
+    const auto status = audio::router().status();
+    if (host_delay_ms < 0) {
+      // Line the host speakers up with the client speakers (useful in the same room)
+      host_delay_ms = client_latency_ms > 0 ? std::max(0, client_latency_ms - status.host_render_latency_ms) : 0;
+    }
+
+    audio::router().set_route((audio::route_e) route, host_volume, host_delay_ms);
+    BOOST_LOG(info) << "Audio route: "sv << audio::to_string((audio::route_e) route) << ", host volume "sv
+                    << audio::router().status().host_volume << "%, host delay "sv << host_delay_ms << " ms"sv;
+
+    // Without the mixer the host keeps playing natively: "client only" can't be honoured
+    return status.mixer_active || route != APOLLO_AUDIO_ROUTE_CLIENT;
+  }
+
   void controlBroadcastThread(control_server_t *server) {
     server->map(packetTypes[IDX_PERIODIC_PING], [](session_t *session, const std::string_view &payload) {
       BOOST_LOG(verbose) << "type [IDX_PERIODIC_PING]"sv;
@@ -959,7 +1166,79 @@ namespace stream {
     server->map(packetTypes[IDX_REQUEST_IDR_FRAME], [&](session_t *session, const std::string_view &payload) {
       BOOST_LOG(debug) << "type [IDX_REQUEST_IDR_FRAME]"sv;
 
+      if (session->quality.monitor) {
+        session->quality.monitor->on_idr_request(std::chrono::steady_clock::now());
+      }
       session->video.idr_events->raise(true);
+    });
+
+    // Per-frame FEC status (sent by stock Moonlight/Artemis for frames that needed FEC or were lost)
+    server->map(SS_FRAME_FEC_STATUS_PTYPE, [&](session_t *session, const std::string_view &payload) {
+      if (!session->quality.monitor) {
+        return;
+      }
+      if (auto status = quality::fec_status_t::parse(payload.data(), payload.size())) {
+        BOOST_LOG(verbose) << "type [SS_FRAME_FEC_STATUS] frame "sv << status->frame_index << ": data "sv
+                           << status->received_data_packets << '/' << status->total_data_packets << ", parity "sv
+                           << status->received_parity_packets << '/' << status->total_parity_packets;
+        session->quality.monitor->on_fec_status(*status, std::chrono::steady_clock::now());
+      }
+    });
+
+    server->map(APOLLO_PTYPE_NET_REPORT, [&](session_t *session, const std::string_view &payload) {
+      if (!session->quality.monitor) {
+        return;
+      }
+      if (auto report = quality::client_report_t::parse(payload.data(), payload.size())) {
+        session->quality.monitor->on_client_report(*report, std::chrono::steady_clock::now());
+      }
+    });
+
+    server->map(APOLLO_PTYPE_QUALITY_SET, [&](session_t *session, const std::string_view &payload) {
+      auto &q = session->quality;
+      if (!q.controller || payload.size() < sizeof(APOLLO_QUALITY_SET)) {
+        return;
+      }
+
+      APOLLO_QUALITY_SET msg;
+      std::memcpy(&msg, payload.data(), sizeof(msg));
+      if (msg.version != APOLLO_EXT_VERSION) {
+        return;
+      }
+
+      auto now = std::chrono::steady_clock::now();
+      if (config::smart_quality.allow_client_override && msg.mode <= APOLLO_QUALITY_MODE_AGGRESSIVE) {
+        q.controller->set_mode((quality::mode_e) msg.mode, now);
+      }
+      q.controller->update_limits(msg.minFps, msg.minHeight, (int) msg.maxBitrateKbps);
+      BOOST_LOG(info) << "Smart Quality: client set mode "sv << quality::to_string(q.controller->mode());
+      send_quality_state(session);
+    });
+
+    server->map(APOLLO_PTYPE_AUDIO_ROUTE_SET, [&](session_t *session, const std::string_view &payload) {
+      if (payload.size() < sizeof(APOLLO_AUDIO_ROUTE_SET)) {
+        return;
+      }
+      APOLLO_AUDIO_ROUTE_SET msg;
+      std::memcpy(&msg, payload.data(), sizeof(msg));
+      if (msg.version != APOLLO_EXT_VERSION) {
+        return;
+      }
+
+      const int volume = msg.hostVolume == 0xFF ? -1 : msg.hostVolume;
+      const bool ok = apply_audio_route(msg.route, volume, msg.hostDelayMs, msg.clientAudioLatencyMs);
+      send_audio_route_state(session, !ok);
+    });
+
+    server->map(APOLLO_PTYPE_TIME_SYNC_REQ, [&](session_t *session, const std::string_view &payload) {
+      if (payload.size() < sizeof(APOLLO_TIME_SYNC)) {
+        return;
+      }
+      APOLLO_TIME_SYNC msg;
+      std::memcpy(&msg, payload.data(), sizeof(msg));
+      msg.hostRecvUs = video_clock_us(std::chrono::steady_clock::now());
+      msg.hostSendUs = video_clock_us(std::chrono::steady_clock::now());
+      send_apollo_msg(session, APOLLO_PTYPE_TIME_SYNC_RESP, &msg, sizeof(msg), false);
     });
 
     server->map(packetTypes[IDX_INVALIDATE_REF_FRAMES], [&](session_t *session, const std::string_view &payload) {
@@ -972,6 +1251,9 @@ namespace stream {
         << "firstFrame [" << firstFrame << ']' << std::endl
         << "lastFrame [" << lastFrame << ']';
 
+      if (session->quality.monitor) {
+        session->quality.monitor->on_rfi_request(std::chrono::steady_clock::now());
+      }
       session->video.invalidate_ref_frames_events->raise(std::make_pair(firstFrame, lastFrame));
     });
 
@@ -1128,6 +1410,7 @@ namespace stream {
     auto broadcast_shutdown_event = mail::man->event<bool>(mail::broadcast_shutdown);
     while (!shutdown_event->peek() && !broadcast_shutdown_event->peek()) {
       bool has_session_awaiting_peer = false;
+      bool has_quality_session = false;
 
       {
         auto lg = server->_sessions.lock();
@@ -1183,6 +1466,17 @@ namespace stream {
 
               send_hdr_mode(session, std::move(hdr_info));
             }
+
+            quality_tick(session, now);
+
+            // Apollo-LL clients get the effective audio route once audio is flowing
+            if (!session->audio.route_state_sent && session->audio.ts0_video_us.load(std::memory_order_relaxed) >= 0) {
+              send_audio_route_state(session);
+              session->audio.route_state_sent = true;  // Don't retry every loop for stock clients
+            }
+            if (session->quality.controller) {
+              has_quality_session = true;
+            }
           }
 
           ++pos;
@@ -1195,7 +1489,8 @@ namespace stream {
         break;
       }
 
-      server->iterate(150ms);
+      // Smart Quality ticks at ~10 Hz: don't block longer than half a tick when it's active
+      server->iterate(has_quality_session ? 50ms : 150ms);
     }
 
     // Let all remaining connections know the server is shutting down
@@ -1328,6 +1623,7 @@ namespace stream {
     auto shutdown_event = mail::man->event<bool>(mail::broadcast_shutdown);
     auto packets = mail::man->queue<video::packet_t>(mail::video_packets);
     auto video_epoch = std::chrono::steady_clock::now();
+    video_epoch_ticks.store(video_epoch.time_since_epoch().count(), std::memory_order_relaxed);
 
     // Video traffic is sent on this thread
     platf::adjust_thread_priority(platf::thread_priority_e::high);
@@ -1398,7 +1694,14 @@ namespace stream {
         frame_header.frame_processing_latency = 0;
       }
 
-      auto fecPercentage = config::stream.fec_percentage;
+      // Smart Quality adapts FEC per session; otherwise keep the configured percentage
+      auto fecPercentage = session->quality.controller ? session->quality.fec_percentage.load(std::memory_order_relaxed) : config::stream.fec_percentage;
+
+      // Per-frame statistics for Smart Quality
+      quality::frame_sent_t frame_stats;
+      frame_stats.frame_index = packet->frame_index();
+      frame_stats.processing_ms = frame_header.frame_processing_latency / 10.0;
+      frame_stats.idr = packet->is_idr();
 
       // Insert space for packet headers
       auto blocksize = session->config.packetsize + MAX_RTP_HEADER_SIZE;
@@ -1461,7 +1764,10 @@ namespace stream {
 
       try {
         // Use around 80% of 1Gbps          1Gbps            percent    ms     packet      byte
-        size_t ratecontrol_packets_in_1ms = std::giga::num * 80 / 100 / 1000 / blocksize / 8;
+        // Smart Quality paces at ~1.1x the measured link capacity instead, so Wi-Fi APs don't
+        // overflow their queues (and drop packets) when a large frame is sent at wire speed.
+        const size_t pacing_bps = session->quality.controller ? (size_t) session->quality.pacing_mbps.load(std::memory_order_relaxed) * 1'000'000 : (size_t) std::giga::num * 80 / 100;
+        size_t ratecontrol_packets_in_1ms = std::max<size_t>(1, pacing_bps / 1000 / blocksize / 8);
 
         // Send less than 64K in a single batch.
         // On Windows, batches above 64K seem to bypass SO_SNDBUF regardless of its size,
@@ -1594,6 +1900,7 @@ namespace stream {
               batch_info.block_count = current_batch_size;
 
               frame_send_batch_latency_logger.first_point_now();
+              const auto send_start = std::chrono::steady_clock::now();
               // Use a batched send if it's supported on this platform
               if (!platf::send_batch(batch_info)) {
                 // Batched send is not available, so send each packet individually
@@ -1614,6 +1921,7 @@ namespace stream {
                 }
               }
               frame_send_batch_latency_logger.second_point_now_and_log();
+              frame_stats.send_blocked_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - send_start).count();
 
               ratecontrol_group_packets_sent += current_batch_size;
               ratecontrol_frame_packets_sent += current_batch_size;
@@ -1634,11 +1942,19 @@ namespace stream {
                              << (packet->is_idr() ? " Key" : "")
                              << (packet->after_ref_frame_invalidation ? " RFI" : "");
 
+          frame_stats.data_packets += shards.data_shards;
+          frame_stats.parity_packets += shards.size() - shards.data_shards;
+          frame_stats.wire_bytes += shards.size() * (shards.blocksize + shards.prefixsize);
+
           ++blockIndex;
           lowseq += shards.size();
         });
 
         session->video.lowseq = lowseq;
+
+        if (session->quality.monitor) {
+          session->quality.monitor->on_frame_sent(frame_stats, std::chrono::steady_clock::now());
+        }
       } catch (const std::exception &e) {
         BOOST_LOG(error) << "Broadcast video failed "sv << e.what();
         std::this_thread::sleep_for(100ms);
@@ -1681,6 +1997,12 @@ namespace stream {
 
       auto sequenceNumber = session->audio.sequenceNumber;
       auto timestamp = session->audio.timestamp;
+
+      if (timestamp == 0 && session->audio.ts0_video_us.load(std::memory_order_relaxed) < 0) {
+        // The first packet carries roughly one packet duration of capture + encode latency
+        auto ts0 = std::chrono::steady_clock::now() - std::chrono::milliseconds {session->config.audio.packetDuration};
+        session->audio.ts0_video_us.store((int64_t) video_clock_us(ts0), std::memory_order_relaxed);
+      }
 
       *(std::uint32_t *) iv.data() = util::endian::big<std::uint32_t>(session->audio.avRiKeyId + sequenceNumber);
 
@@ -2086,6 +2408,9 @@ namespace stream {
       BOOST_LOG(debug) << "Session ended"sv;
     }
 
+    void init_quality(session_t &session);
+    void init_audio_route(session_t &session);
+
     int start(session_t &session, const std::string &addr_string) {
       session.input = input::alloc(session.mail);
 
@@ -2111,6 +2436,10 @@ namespace stream {
       session.audio.peer.port(0);
 
       session.pingTimeout = std::chrono::steady_clock::now() + config::stream.ping_timeout;
+
+      // Must run before the video thread reads session.config.monitor
+      init_quality(session);
+      init_audio_route(session);
 
       session.audioThread = std::thread {audioThread, &session};
       session.videoThread = std::thread {videoThread, &session};
@@ -2143,6 +2472,108 @@ namespace stream {
       }
 
       return 0;
+    }
+
+    /**
+     * @brief Set up Smart Quality Auto for a session that is about to start streaming.
+     */
+    void init_quality(session_t &session) {
+      auto &cfg = session.config;
+
+      // Input mapping must keep the negotiated resolution even if Smart Quality lowers the encode size
+      cfg.monitor.clientWidth = cfg.monitor.width;
+      cfg.monitor.clientHeight = cfg.monitor.height;
+
+      if (!config::smart_quality.enable || cfg.monitor.input_only) {
+        return;
+      }
+
+      auto mode = quality::mode_from_string(config::smart_quality.default_mode).value_or(quality::mode_e::off);
+      if (config::smart_quality.allow_client_override && cfg.qualityMode <= APOLLO_QUALITY_MODE_AGGRESSIVE) {
+        mode = (quality::mode_e) cfg.qualityMode;
+      }
+
+      // Keep a controller in "off" mode only for clients that can switch modes during the session
+      const bool client_can_switch = cfg.apolloClientFlags & APOLLO_CFF_QUALITY_STATE;
+      if (mode == quality::mode_e::off && !client_can_switch) {
+        return;
+      }
+
+      quality::limits_t limits;
+      limits.client_width = cfg.monitor.width;
+      limits.client_height = cfg.monitor.height;
+      limits.client_fps = cfg.monitor.framerate;
+      limits.max_video_kbps = cfg.monitor.bitrate;
+      if (config::smart_quality.max_bitrate_kbps > 0) {
+        limits.max_video_kbps = std::min(limits.max_video_kbps, config::smart_quality.max_bitrate_kbps);
+      }
+      limits.min_video_kbps = std::min(config::smart_quality.min_bitrate_kbps, limits.max_video_kbps);
+      limits.min_fps = cfg.qualityMinFps > 0 ? cfg.qualityMinFps : config::smart_quality.min_fps;
+      limits.min_height = cfg.qualityMinHeight > 0 ? cfg.qualityMinHeight : config::smart_quality.min_height;
+      limits.dynamic_resolution = config::smart_quality.dynamic_resolution && (cfg.apolloClientFlags & APOLLO_CFF_DYNAMIC_RESOLUTION);
+      limits.dynamic_fec = config::smart_quality.dynamic_fec;
+      limits.fec_min = config::smart_quality.fec_min;
+      limits.fec_max = config::smart_quality.fec_max;
+      limits.adaptive_pacing = config::smart_quality.adaptive_pacing;
+      limits.adaptive_preset = config::smart_quality.adaptive_preset;
+      limits.default_fec_percent = config::stream.fec_percentage;
+      limits.configured_preset = std::clamp(config::video.nv.quality_preset, 1, 7);
+      limits.codec = cfg.monitor.videoFormat == 2 ? quality::codec_e::av1 : (cfg.monitor.videoFormat == 1 ? quality::codec_e::hevc : quality::codec_e::h264);
+
+      const auto now = std::chrono::steady_clock::now();
+      auto &q = session.quality;
+      q.monitor = std::make_unique<quality::network_monitor_t>(now);
+      q.controller = std::make_unique<quality::controller_t>(mode, limits, now);
+      q.fec_percentage.store(q.controller->state().fec_percent, std::memory_order_relaxed);
+      q.pacing_mbps.store(800, std::memory_order_relaxed);
+      q.rate_events = session.mail->event<quality::rate_cmd_t>(mail::quality_rate);
+      q.reinit_events = session.mail->event<quality::reinit_cmd_t>(mail::quality_reinit);
+
+      if (mode != quality::mode_e::off) {
+        // Create the encoder directly with the controller's starting point (no early reinit)
+        cfg.monitor.bitrate = q.controller->initial_video_kbps();
+        if (limits.adaptive_preset) {
+          cfg.monitor.sqPresetOverride = q.controller->initial_preset();
+        }
+      }
+
+      if (!config::smart_quality.log_csv.empty()) {
+        auto path = config::smart_quality.log_csv + "." + std::to_string(session.launch_session_id) + ".csv";
+        q.csv = std::make_unique<std::ofstream>(path, std::ios::out | std::ios::trunc);
+        if (q.csv->is_open()) {
+          *q.csv << "t_ms,mode,reason,rtt_ms,q_delay_ms,owd_slope_us_s,loss_pre_fec,frames_lost,sent_kbps,goodput_kbps,"
+                    "capacity_kbps,wire_kbps,video_kbps,fec_pct,pacing_mbps,width,height,fps,preset,encode_p95_ms,send_blocked_ms\n";
+        } else {
+          BOOST_LOG(warning) << "Smart Quality: couldn't open CSV log "sv << path;
+          q.csv.reset();
+        }
+      }
+
+      BOOST_LOG(info) << "Smart Quality: mode "sv << quality::to_string(mode)
+                      << ", ceiling "sv << limits.max_video_kbps << " kbps, start "sv << cfg.monitor.bitrate << " kbps"
+                      << ", dynamic resolution "sv << (limits.dynamic_resolution ? "on"sv : "off"sv)
+                      << ", client reports "sv << ((cfg.apolloClientFlags & APOLLO_CFF_NET_REPORT) ? "yes"sv : "no"sv);
+    }
+
+    /**
+     * @brief Pick the initial audio route: the client's choice (Apollo-LL), the host default, or
+     *        Moonlight's "play audio on host" option for stock clients.
+     */
+    void init_audio_route(session_t &session) {
+      const auto &cfg = session.config;
+      int route = cfg.audioRoute;
+      if (route > APOLLO_AUDIO_ROUTE_HOST) {
+        auto configured = audio::route_from_string(config::audio_routing.default_route);
+        if (configured) {
+          route = (int) *configured;
+        } else {
+          route = cfg.audio.flags[audio::config_t::HOST_AUDIO] ? APOLLO_AUDIO_ROUTE_BOTH : APOLLO_AUDIO_ROUTE_CLIENT;
+        }
+      }
+
+      const int volume = cfg.audioHostVolume >= 0 ? cfg.audioHostVolume : config::audio_routing.host_volume;
+      const int delay = config::audio_routing.host_sync_delay_ms;  // -1 (auto) resolves to 0 until the client reports its latency
+      apply_audio_route(route, volume, delay < 0 ? 0 : delay, 0);
     }
 
     std::shared_ptr<session_t> alloc(config_t &config, rtsp_stream::launch_session_t &launch_session) {

@@ -3,6 +3,7 @@
  * @brief Definitions for video.
  */
 // standard includes
+#include <array>
 #include <atomic>
 #include <bitset>
 #include <list>
@@ -27,6 +28,7 @@ extern "C" {
 #include "input.h"
 #include "logging.h"
 #include "nvenc/nvenc_base.h"
+#include "quality/quality_controller.h"
 #include "platform/common.h"
 #include "sync.h"
 #include "video.h"
@@ -377,6 +379,26 @@ namespace video {
       request_idr_frame();
     }
 
+    bool reconfigure_rate(int bitrate_kbps, int framerate) override {
+      // Only FFmpeg's QSV encoder re-reads its BRC parameters at runtime (qsvenc.c: update_bitrate()).
+      // AMF and the other wrappers only read the bitrate during init, so Smart Quality recreates them.
+      if (!avcodec_ctx || !avcodec_ctx->codec || !std::string_view {avcodec_ctx->codec->name}.ends_with("_qsv")) {
+        return false;
+      }
+
+      const int64_t bitrate = (int64_t) bitrate_kbps * 1000;
+      const bool vbr_trick = avcodec_ctx->bit_rate == avcodec_ctx->rc_max_rate - 1;  // CBR_WITH_VBR
+      avcodec_ctx->rc_max_rate = bitrate;
+      avcodec_ctx->bit_rate = vbr_trick ? bitrate - 1 : bitrate;
+      if (avcodec_ctx->rc_min_rate) {
+        avcodec_ctx->rc_min_rate = bitrate;
+      }
+      if (avcodec_ctx->rc_buffer_size) {
+        avcodec_ctx->rc_buffer_size = (int) (bitrate / std::max(1, framerate));
+      }
+      return true;
+    }
+
     avcodec_ctx_t avcodec_ctx;
     std::unique_ptr<platf::avcodec_encode_device_t> device;
 
@@ -418,6 +440,10 @@ namespace video {
       if (!device->nvenc->invalidate_ref_frames(first_frame, last_frame)) {
         force_idr = true;
       }
+    }
+
+    bool reconfigure_rate(int bitrate_kbps, int framerate) override {
+      return device && device->nvenc && device->nvenc->reconfigure_rate(bitrate_kbps, framerate);
     }
 
     nvenc::nvenc_encoded_frame encode_frame(uint64_t frame_index) {
@@ -1515,6 +1541,31 @@ namespace video {
     return -1;
   }
 
+  /**
+   * @brief Map a Smart Quality preset level to the encoder specific FFmpeg option value.
+   * @return `std::nullopt` if the option is not a preset option of this encoder.
+   */
+  std::optional<int> sq_avcodec_preset_value(std::string_view encoder_name, int video_format, std::string_view option_name, int level) {
+    level = std::clamp(level, 1, 7);
+    if (encoder_name == "quicksync"sv && option_name == "preset"sv) {
+      // FFmpeg QSV presets map to MFX TargetUsage: 1 = veryslow (best quality) .. 7 = veryfast
+      return 8 - level;
+    }
+    if (encoder_name == "amdvce"sv && option_name == "quality"sv) {
+      // Values from the AMF SDK (VideoEncoderVCE.h / VideoEncoderHEVC.h / VideoEncoderAV1.h)
+      const int bucket = level <= 2 ? 0 : (level <= 4 ? 1 : 2);  // speed / balanced / quality
+      switch (video_format) {
+        case 0:  // H.264: BALANCED = 0, SPEED = 1, QUALITY = 2
+          return std::array {1, 0, 2}[bucket];
+        case 1:  // HEVC: QUALITY = 0, BALANCED = 5, SPEED = 10
+          return std::array {10, 5, 0}[bucket];
+        case 2:  // AV1: QUALITY = 30, BALANCED = 70, SPEED = 100
+          return std::array {100, 70, 30}[bucket];
+      }
+    }
+    return std::nullopt;
+  }
+
   std::unique_ptr<avcodec_encode_session_t> make_avcodec_encode_session(
     platf::display_t *disp,
     const encoder_t &encoder,
@@ -1702,7 +1753,15 @@ namespace video {
       ctx->thread_count = ctx->slices;
 
       AVDictionary *options {nullptr};
-      auto handle_option = [&options, &config](const encoder_t::option_t &option) {
+      auto handle_option = [&options, &config, &encoder](const encoder_t::option_t &option) {
+        // Smart Quality may override the preset for this session (abstract level 1 = fastest .. 7 = best)
+        if (config.sqPresetOverride >= 1) {
+          if (auto value = sq_avcodec_preset_value(encoder.name, config.videoFormat, option.name, config.sqPresetOverride)) {
+            av_dict_set_int(&options, option.name.c_str(), *value, 0);
+            return;
+          }
+        }
+
         std::visit(
           util::overloaded {
             [&](int v) {
@@ -1911,12 +1970,13 @@ namespace video {
     int &frame_nr,  // Store progress of the frame number
     safe::mail_t mail,
     img_event_t images,
-    config_t config,
+    config_t &config,  // By reference: Smart Quality rate changes must survive encoder recreation
     std::shared_ptr<platf::display_t> disp,
     std::unique_ptr<platf::encode_device_t> encode_device,
     safe::signal_t &reinit_event,
     const encoder_t &encoder,
-    void *channel_data
+    void *channel_data,
+    std::chrono::steady_clock::time_point *last_rate_reinit
   ) {
     auto session = make_encode_session(disp.get(), encoder, config, disp->width, disp->height, std::move(encode_device));
     if (!session) {
@@ -1948,6 +2008,45 @@ namespace video {
     auto min_frame_diff = encode_frame_threshold - frame_variation_threshold;
     BOOST_LOG(info) << "Minimum FPS target set to ~"sv << (minimum_fps_target / 2000) << "fps ("sv << max_frametime * 2 << ")"sv;
     BOOST_LOG(info) << "Encoding Frame threshold: "sv << encode_frame_threshold;
+
+    // Smart Quality (Apollo-LL): FPS/bitrate change in place, geometry/preset need a new encoder
+    auto quality_rate_events = mail->event<quality::rate_cmd_t>(mail::quality_rate);
+    auto quality_reinit_events = mail->event<quality::reinit_cmd_t>(mail::quality_reinit);
+
+    // Returns true when the encoder must be recreated to apply the command
+    auto apply_quality_rate = [&](const quality::rate_cmd_t &cmd) -> bool {
+      if (cmd.fps > 0 && cmd.fps != config.framerate) {
+        // Keep the encoding/requested framerate ratio (warp mode) and let the existing
+        // "frame comes in way too fast" logic drop the extra captured frames.
+        config.encodingFramerate = std::max(1, (int) std::lround((double) config.encodingFramerate * cmd.fps / config.framerate));
+        config.framerate = cmd.fps;
+        encode_frame_threshold = std::chrono::nanoseconds(1000ms) * 1000 / config.encodingFramerate;
+        frame_variation_threshold = encode_frame_threshold / 4;
+        min_frame_diff = encode_frame_threshold - frame_variation_threshold;
+        BOOST_LOG(info) << "Smart Quality: encoding framerate set to "sv << config.encodingFramerate << " fps"sv;
+      }
+
+      const int previous_bitrate = config.bitrate;
+      config.bitrate = cmd.video_kbps;
+      if (session->reconfigure_rate(cmd.video_kbps, config.framerate)) {
+        return false;
+      }
+
+      // The encoder can't change on the fly (e.g. AMF): recreating it costs an IDR frame, so only
+      // do it for significant changes and not too often. Otherwise keep the old bitrate for now.
+      const auto now = std::chrono::steady_clock::now();
+      const bool significant = std::abs(cmd.video_kbps - previous_bitrate) >= previous_bitrate / 5;
+      const bool allowed = !last_rate_reinit || now - *last_rate_reinit >= 3s;
+      if (significant && allowed) {
+        if (last_rate_reinit) {
+          *last_rate_reinit = now;
+        }
+        BOOST_LOG(info) << "Smart Quality: encoder can't change bitrate on the fly, recreating it ("sv << previous_bitrate << " -> "sv << cmd.video_kbps << " kbps)"sv;
+        return true;
+      }
+      config.bitrate = previous_bitrate;
+      return false;
+    };
 
     auto shutdown_event = mail->event<bool>(mail::shutdown);
     auto packets = mail::man->queue<packet_t>(mail::video_packets);
@@ -2013,6 +2112,16 @@ namespace video {
 
       if (requested_idr_frame) {
         session->request_idr_frame();
+      }
+
+      // Smart Quality: capture_async() recreates the encoder with the new geometry/preset
+      if (quality_reinit_events->peek()) {
+        break;
+      }
+      if (auto cmd = quality_rate_events->pop(0ms)) {
+        if (apply_quality_rate(*cmd)) {
+          break;
+        }
       }
 
       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
@@ -2391,6 +2500,8 @@ namespace video {
 
     auto touch_port_event = mail->event<input::touch_port_t>(mail::touch_port);
     auto hdr_event = mail->event<hdr_info_t>(mail::hdr);
+    auto quality_reinit_events = mail->event<quality::reinit_cmd_t>(mail::quality_reinit);
+    std::chrono::steady_clock::time_point last_rate_reinit {};
 
     // Encoding takes place on this thread
     platf::adjust_thread_priority(platf::thread_priority_e::high);
@@ -2414,13 +2525,39 @@ namespace video {
 
       auto &encoder = *chosen_encoder;
 
+      // Smart Quality: apply a pending encoder reconfiguration. Only the encoder changes, the
+      // display (including Apollo's virtual display) keeps its resolution and refresh rate.
+      if (auto cmd = quality_reinit_events->pop(0ms)) {
+        if (cmd->width > 0 && cmd->height > 0) {
+          config.width = cmd->width;
+          config.height = cmd->height;
+        }
+        if (cmd->fps > 0 && cmd->fps != config.framerate) {
+          config.encodingFramerate = std::max(1, (int) std::lround((double) config.encodingFramerate * cmd->fps / config.framerate));
+          config.framerate = cmd->fps;
+        }
+        if (cmd->video_kbps > 0) {
+          config.bitrate = cmd->video_kbps;
+        }
+        config.sqPresetOverride = cmd->preset;
+        BOOST_LOG(info) << "Smart Quality: recreating encoder at "sv << config.width << 'x' << config.height << '@' << config.framerate
+                        << ", "sv << config.bitrate << " kbps, preset level "sv << config.sqPresetOverride;
+      }
+
       auto encode_device = make_encode_device(*display, encoder, config);
       if (!encode_device) {
         return;
       }
 
-      // absolute mouse coordinates require that the dimensions of the screen are known
-      touch_port_event->raise(make_port(display.get(), config));
+      // absolute mouse coordinates require that the dimensions of the screen are known.
+      // Input keeps using the resolution negotiated with the client, even if Smart Quality
+      // lowered the encoding resolution.
+      auto port_config = config;
+      if (config.clientWidth > 0 && config.clientHeight > 0) {
+        port_config.width = config.clientWidth;
+        port_config.height = config.clientHeight;
+      }
+      touch_port_event->raise(make_port(display.get(), port_config));
 
       // Update client with our current HDR display state
       hdr_info_t hdr_info = std::make_unique<hdr_info_raw_t>(false);
@@ -2442,7 +2579,8 @@ namespace video {
         std::move(encode_device),
         ref->reinit_event,
         *ref->encoder_p,
-        channel_data
+        channel_data,
+        &last_rate_reinit
       );
     }
   }

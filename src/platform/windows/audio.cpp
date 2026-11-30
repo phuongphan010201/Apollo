@@ -16,6 +16,7 @@
 #include <synchapi.h>
 
 // local includes
+#include "audio_render.h"
 #include "misc.h"
 #include "src/config.h"
 #include "src/logging.h"
@@ -733,6 +734,33 @@ namespace platf::audio {
       const auto match_list = match_all_fields(from_utf8(sink));
       const auto matched = find_device_id(match_list);
       return static_cast<bool>(matched);
+    }
+
+    // ---- Apollo-LL audio routing ----
+
+    bool supports_host_render() const override {
+      return true;
+    }
+
+    /**
+     * @brief Resolve a sink name (device id, friendly name or our "virtual-" encoding) to a device id.
+     */
+    std::wstring resolve_device_id(const std::string &sink) {
+      if (auto virtual_info = extract_virtual_sink_info(sink)) {
+        return virtual_info->first;
+      }
+      if (auto matched = find_device_id(match_all_fields(from_utf8(sink)))) {
+        return matched->second;
+      }
+      return from_utf8(sink);
+    }
+
+    std::unique_ptr<host_render_t> host_renderer(const std::string &sink, int channels, std::uint32_t sample_rate) override {
+      return make_wasapi_host_renderer(resolve_device_id(sink), channels, sample_rate);
+    }
+
+    std::unique_ptr<deinit_t> normalize_sink_volume(const std::string &sink) override {
+      return make_endpoint_volume_guard(resolve_device_id(sink));
     }
 
     /**

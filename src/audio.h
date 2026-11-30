@@ -71,6 +71,9 @@ namespace audio {
 
     bool restore_sink;
     platf::sink_t sink;
+
+    // Apollo-LL mixer: only one session drives the host speaker renderer
+    std::unique_ptr<std::atomic_bool> host_render_flag;
   };
 
   using buffer_t = util::buffer_t<std::uint8_t>;
@@ -106,4 +109,10 @@ namespace audio {
    * @examples_end
    */
   bool is_audio_ctx_sink_available(const audio_ctx_t &ctx);
+
+  /**
+   * @brief Whether every audio route can be switched seamlessly (Apollo-LL mixer mode):
+   *        mixer enabled in the configuration, virtual sink present, host renderer supported.
+   */
+  bool is_seamless_routing_available();
 }  // namespace audio

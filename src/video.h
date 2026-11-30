@@ -48,6 +48,11 @@ namespace video {
 
     int encodingFramerate; // Requested display framerate
     bool input_only;
+
+    // ---- Apollo-LL Smart Quality (appended fields, keep at the end) ----
+    int sqPresetOverride = -1;  // Abstract encoder preset level, 1 = fastest .. 7 = best quality, -1 = host configuration
+    int clientWidth = 0;  // Resolution negotiated with the client. width/height may be lowered by Smart Quality,
+    int clientHeight = 0;  // but input mapping (touch port) must keep using the negotiated size.
   };
 
   platf::mem_type_e map_base_dev_type(AVHWDeviceType type);
@@ -213,6 +218,16 @@ namespace video {
     virtual void request_normal_frame() = 0;
 
     virtual void invalidate_ref_frames(int64_t first_frame, int64_t last_frame) = 0;
+
+    /**
+     * @brief Change the rate control target on the fly (Smart Quality), without an IDR frame.
+     * @param bitrate_kbps New average bitrate.
+     * @param framerate New frame rate used for the per-frame bit budget.
+     * @return `false` if the encoder can't be reconfigured; the caller then recreates it.
+     */
+    virtual bool reconfigure_rate(int bitrate_kbps, int framerate) {
+      return false;
+    }
   };
 
   // encoders

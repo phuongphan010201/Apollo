@@ -552,9 +552,56 @@ namespace platf {
     virtual ~mic_t() = default;
   };
 
+  /**
+   * @brief Plays audio on a host output device (Apollo-LL audio routing, host speaker path).
+   */
+  class host_render_t {
+  public:
+    virtual ~host_render_t() = default;
+
+    /**
+     * @brief Queue interleaved float frames. Never blocks; drops samples if the queue is full.
+     */
+    virtual void push(const float *data, std::size_t frames) = 0;
+
+    /**
+     * @brief Estimated output latency (queue + device buffer) in milliseconds.
+     */
+    virtual int latency_ms() const = 0;
+
+    /**
+     * @brief `false` once the device is gone (unplugged, disabled...).
+     */
+    virtual bool active() const = 0;
+  };
+
   class audio_control_t {
   public:
     virtual int set_sink(const std::string &sink) = 0;
+
+    /**
+     * @brief Whether host_renderer() is implemented on this platform.
+     */
+    virtual bool supports_host_render() const {
+      return false;
+    }
+
+    /**
+     * @brief Create a low latency renderer for a host output device (Apollo-LL audio routing).
+     * @param sink Device identifier as returned in `sink_t::host`.
+     * @return `nullptr` if unsupported or if the device can't be opened.
+     */
+    virtual std::unique_ptr<host_render_t> host_renderer(const std::string &sink, int channels, std::uint32_t sample_rate) {
+      return nullptr;
+    }
+
+    /**
+     * @brief Force a sink to 100 % volume and unmuted while streaming, so the captured level is stable.
+     * @return A guard restoring the previous volume, or `nullptr` if unsupported.
+     */
+    virtual std::unique_ptr<deinit_t> normalize_sink_volume(const std::string &sink) {
+      return nullptr;
+    }
 
     virtual std::unique_ptr<mic_t> microphone(const std::uint8_t *mapping, int channels, std::uint32_t sample_rate, std::uint32_t frame_size) = 0;
 

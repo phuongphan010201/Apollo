@@ -36,6 +36,14 @@ namespace stream {
     uint32_t encryptionFlagsEnabled;
 
     std::optional<int> gcmap;
+
+    // ---- Apollo-LL (negotiated through x-apollo-* SDP attributes, see ApolloExt.h) ----
+    uint32_t apolloClientFlags = 0;  ///< APOLLO_CFF_*
+    int qualityMode = 0xFF;  ///< APOLLO_QUALITY_MODE_*, 0xFF = host default
+    int qualityMinFps = 0;  ///< 0 = host default
+    int qualityMinHeight = 0;  ///< 0 = host default
+    int audioRoute = 0xFF;  ///< APOLLO_AUDIO_ROUTE_*, 0xFF = host default
+    int audioHostVolume = -1;  ///< 0-100, -1 = host default
   };
 
   namespace session {
