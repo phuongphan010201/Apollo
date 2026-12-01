@@ -1,6 +1,12 @@
-# Apollo
+# Opalla
 
-Apollo is a self-hosted desktop stream host for [Artemis(Moonlight Noir)](https://github.com/ClassicOldSong/moonlight-android). Offering low latency, native client resolution, cloud gaming server capabilities with support for AMD, Intel, and Nvidia GPUs for hardware encoding. Software encoding is also available. A web UI is provided to allow configuration and client pairing from your favorite web browser. Pair from the local server or any mobile device.
+> **Opalla is a fork of [Apollo](https://github.com/ClassicOldSong/Apollo) by ClassicOldSong (SudoMaker),
+> itself a fork of [Sunshine](https://github.com/LizardByte/Sunshine).** It adds Smart Quality Auto
+> (network-adaptive bitrate/FEC/FPS/resolution, latency first) and seamless audio routing, see
+> [APOLLO_LL_PLAN.md](APOLLO_LL_PLAN.md). It is not an official Apollo release. Licensed under GPLv3,
+> like the projects it is based on. Wiki links below point to the upstream Apollo documentation.
+
+Opalla (Apollo) is a self-hosted desktop stream host for [Artemis(Moonlight Noir)](https://github.com/ClassicOldSong/moonlight-android). Offering low latency, native client resolution, cloud gaming server capabilities with support for AMD, Intel, and Nvidia GPUs for hardware encoding. Software encoding is also available. A web UI is provided to allow configuration and client pairing from your favorite web browser. Pair from the local server or any mobile device.
 
 Major features:
 

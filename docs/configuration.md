@@ -1704,7 +1704,7 @@ editing the `conf` file in a text editor. Use the examples as reference.
     </tr>
 </table>
 
-## Low Latency (Apollo-LL)
+## Low Latency (Opalla)
 
 Smart Quality Auto adapts bitrate, FEC, packet pacing, FPS, resolution and encoder preset to the measured network conditions, favouring latency over visual quality. Audio routing selects where the stream audio plays (client, host speakers or both) and can switch during the stream without interruption. See `APOLLO_LL_PLAN.md` for the design.
 

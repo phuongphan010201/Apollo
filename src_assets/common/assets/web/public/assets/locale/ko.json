@@ -325,7 +325,7 @@
     "qsv_slow_hevc": "느린 HEVC 인코딩 허용",
     "qsv_slow_hevc_desc": "이렇게 하면 구형 인텔 GPU에서 HEVC 인코딩이 가능하지만, GPU 사용량이 증가하고 성능이 저하될 수 있습니다.",
     "restart_note": "변경 사항을 적용하기 위해 Apollo이 다시 시작됩니다.",
-    "sunshine_name": "Apollo 이름",
+    "sunshine_name": "Opalla 이름",
     "sunshine_name_desc": "Moonlight에서 표시되는 이름입니다. 지정하지 않으면 PC의 이름이 사용됩니다.",
     "sw_preset": "SW 프리셋",
     "sw_preset_desc": "인코딩 속도(초당 인코딩 프레임 수)와 압축 효율성(비트스트림의 비트당 품질) 간의 절충점을 최적화합니다. 기본값은 초고속입니다.",
@@ -375,7 +375,7 @@
     "startup_errors": "<b>주의!</b> 시작하는 중에 오류가 감지되었습니다. 스트리밍하기 전에 이 오류를 수정할 것을 <b>강력히 권장합니다.</b>",
     "version_dirty": "Apollo이 더 나은 소프트웨어가 될 수 있도록 도와주셔서 감사합니다!",
     "version_latest": "최신 버전의 Apollo을 실행 중입니다.",
-    "welcome": "반가워요, Apollo!"
+    "welcome": "반가워요, Opalla!"
   },
   "navbar": {
     "applications": "애플리케이션",
