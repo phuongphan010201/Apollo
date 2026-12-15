@@ -335,7 +335,10 @@ jobs:
             --desktop-file "./${APP_ID}.desktop" \
             --output appimage
 
-          mv ./*.AppImage ../artifacts/Opalla-Linux-x86_64.AppImage
+          # pick linuxdeploy's output, not linuxdeploy itself
+          out=$(find . -maxdepth 1 -name '*.AppImage' ! -name 'linuxdeploy*' | head -n 1)
+          echo "AppImage: ${out}"
+          mv "$out" ../artifacts/Opalla-Linux-x86_64.AppImage
           chmod +x ../artifacts/Opalla-Linux-x86_64.AppImage
 
       # The Actions log API isn't reachable from every tool; surface the
