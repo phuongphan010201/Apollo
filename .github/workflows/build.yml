@@ -1,0 +1,314 @@
+---
+# Builds the Opalla host for Windows (installer + portable zip) and Linux
+# (.deb for Ubuntu 24.04 and a distro-independent AppImage).
+#
+# - Every push to apollo-ll and every pull request: build and upload the
+#   packages as workflow artifacts (Actions tab -> run -> Artifacts).
+# - Pushing a tag like v1.0.0: same build, then a GitHub Release with the
+#   packages attached.
+name: Build Opalla
+
+on:
+  push:
+    branches:
+      - apollo-ll
+    tags:
+      - 'v*'
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PUBLISHER_NAME: ${{ github.repository_owner }}
+  PUBLISHER_WEBSITE: https://github.com/${{ github.repository }}
+  PUBLISHER_ISSUE_URL: https://github.com/${{ github.repository }}/issues
+
+jobs:
+  windows:
+    name: Windows x64
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # The web UI must be built with the official Node.js: MSYS2's nodejs
+      # crashes during start-up (see docs/building.md).
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Remember Node.js location
+        shell: pwsh
+        run: |
+          "NODE_DIR=$(Split-Path (Get-Command node).Source)" >> $env:GITHUB_ENV
+
+      - name: Setup MSYS2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git
+            mingw-w64-ucrt-x86_64-boost
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-cppwinrt
+            mingw-w64-ucrt-x86_64-curl-winssl
+            mingw-w64-ucrt-x86_64-MinHook
+            mingw-w64-ucrt-x86_64-miniupnpc
+            mingw-w64-ucrt-x86_64-nlohmann-json
+            mingw-w64-ucrt-x86_64-nsis
+            mingw-w64-ucrt-x86_64-onevpl
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-opus
+            mingw-w64-ucrt-x86_64-toolchain
+
+      # SudoVDA.dll (the virtual display driver) is not in git: upstream adds
+      # it by hand before packaging. Take it from an upstream Apollo release
+      # whose signed catalog (sudovda.cat) is identical to ours, so Windows
+      # accepts the driver signature. Falls back to the newest complete,
+      # self-consistent driver set if no catalog matches.
+      - name: Fetch SudoVDA driver binary
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM: ClassicOldSong/Apollo
+        run: |
+          set -euo pipefail
+          dest="$PWD/src_assets/windows/drivers/sudovda"
+          if [ -f "$dest/SudoVDA.dll" ]; then
+            echo "SudoVDA.dll already present"
+            exit 0
+          fi
+          work="$RUNNER_TEMP/sudovda"
+          mkdir -p "$work"
+          fallback=""
+          for tag in $(gh release list -R "$UPSTREAM" --limit 15 --exclude-drafts --json tagName --jq '.[].tagName'); do
+            dir="$work/$tag"
+            mkdir -p "$dir"
+            gh release download "$tag" -R "$UPSTREAM" -p '*.exe' -D "$dir" --clobber || continue
+            for exe in "$dir"/*.exe; do
+              [ -f "$exe" ] || continue
+              7z e -y -r -o"$dir/x" "$exe" SudoVDA.dll sudovda.cat SudoVDA.inf sudovda.cer > /dev/null || true
+            done
+            [ -f "$dir/x/SudoVDA.dll" ] || continue
+            if cmp -s "$dir/x/sudovda.cat" "$dest/sudovda.cat"; then
+              cp "$dir/x/SudoVDA.dll" "$dest/"
+              echo "SudoVDA.dll taken from $UPSTREAM $tag (catalog matches)"
+              exit 0
+            fi
+            if [ -z "$fallback" ] && [ -f "$dir/x/sudovda.cat" ] && [ -f "$dir/x/SudoVDA.inf" ]; then
+              fallback="$dir/x"
+              fallback_tag="$tag"
+            fi
+          done
+          if [ -n "$fallback" ]; then
+            cp "$fallback"/SudoVDA.dll "$fallback"/sudovda.cat "$fallback"/SudoVDA.inf "$dest/"
+            if [ -f "$fallback/sudovda.cer" ]; then cp "$fallback/sudovda.cer" "$dest/"; fi
+            echo "::warning::No upstream release has our sudovda.cat; using the whole driver set from $fallback_tag"
+            exit 0
+          fi
+          echo "::error::Could not find SudoVDA.dll in the last releases of $UPSTREAM"
+          exit 1
+
+      - name: Configure
+        env:
+          BRANCH: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
+          BUILD_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          export PATH="$PATH:$(cygpath -u "$NODE_DIR")"
+          node --version
+          # Outside tag builds, let CMake derive the version from git.
+          if [ -z "$BUILD_VERSION" ]; then unset BUILD_VERSION BRANCH; fi
+          cmake -B build -G Ninja -S . \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_DOCS=OFF \
+            -DBUILD_TESTS=OFF \
+            -DSUNSHINE_ASSETS_DIR=assets \
+            -DSUNSHINE_PUBLISHER_NAME="$PUBLISHER_NAME" \
+            -DSUNSHINE_PUBLISHER_WEBSITE="$PUBLISHER_WEBSITE" \
+            -DSUNSHINE_PUBLISHER_ISSUE_URL="$PUBLISHER_ISSUE_URL"
+
+      - name: Build
+        run: |
+          export PATH="$PATH:$(cygpath -u "$NODE_DIR")"
+          ninja -C build
+
+      - name: Package
+        run: |
+          mkdir -p artifacts
+          cd build
+          cpack -G NSIS
+          cpack -G ZIP
+          mv cpack_artifacts/Opalla.exe ../artifacts/Opalla-Windows-x64-installer.exe
+          mv cpack_artifacts/Opalla.zip ../artifacts/Opalla-Windows-x64-portable.zip
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: Opalla-Windows-x64
+          path: artifacts/
+          if-no-files-found: error
+
+  linux:
+    name: Linux ${{ matrix.name }}
+    runs-on: ubuntu-${{ matrix.dist }}
+    # The AppImage is a bonus; a packaging hiccup there must not hide the .deb.
+    continue-on-error: ${{ matrix.appimage }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: deb (Ubuntu 24.04)
+            dist: '24.04'
+            appimage: false
+            script_args: ''
+          - name: AppImage
+            dist: '22.04'
+            appimage: true
+            script_args: '--appimage-build --ubuntu-test-repo'
+    env:
+      APP_ID: dev.lizardbyte.app.Sunshine
+    steps:
+      # CUDA + build tree need more than the default free space.
+      - name: Maximize build space
+        uses: easimon/maximize-build-space@v10
+        with:
+          root-reserve-mb: 30720
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+          remove-codeql: 'true'
+          remove-docker-images: 'true'
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: AppImage system dependencies
+        if: matrix.appimage
+        run: |
+          sudo add-apt-repository -y universe
+          sudo apt-get update
+          sudo apt-get install -y libdrm-dev libfuse2 libgl-dev libwayland-dev \
+            libx11-xcb-dev libxcb-dri3-dev libxfixes-dev
+
+      # Ubuntu 22.04 ships an old libva; the AppImage bundles a current one.
+      - name: Build latest libva
+        if: matrix.appimage
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP"
+          gh release download --archive=tar.gz --repo=intel/libva
+          tar xzf libva-*.tar.gz && rm libva-*.tar.gz
+          cd libva-*
+          ./autogen.sh --prefix=/usr --libdir=/usr/lib/x86_64-linux-gnu \
+            --enable-drm --enable-x11 --enable-glx --enable-wayland --without-legacy
+          make -j "$(nproc)"
+          sudo make install
+
+      - name: Install build dependencies
+        run: |
+          chmod +x ./scripts/linux_build.sh
+          ./scripts/linux_build.sh --step=deps --skip-cleanup --skip-package ${{ matrix.script_args }}
+
+      - name: Configure
+        env:
+          BRANCH: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
+          BUILD_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          if [ -z "$BUILD_VERSION" ]; then unset BUILD_VERSION BRANCH; fi
+          ./scripts/linux_build.sh --step=cmake --skip-cleanup --skip-package ${{ matrix.script_args }} \
+            --publisher-name="$PUBLISHER_NAME" \
+            --publisher-website="$PUBLISHER_WEBSITE" \
+            --publisher-issue-url="$PUBLISHER_ISSUE_URL"
+          # The script turns warnings into errors; a new compiler warning
+          # should not block a downloadable build.
+          cmake -B build -S . -DBUILD_WERROR=OFF
+
+      - name: Build
+        run: ./scripts/linux_build.sh --step=build --skip-cleanup --skip-package ${{ matrix.script_args }}
+
+      - name: Package .deb
+        if: ${{ !matrix.appimage }}
+        run: |
+          mkdir -p artifacts
+          cpack -G DEB --config ./build/CPackConfig.cmake
+          mv build/cpack_artifacts/Opalla.deb artifacts/Opalla-Linux-ubuntu-24.04-amd64.deb
+
+      - name: Package AppImage
+        if: matrix.appimage
+        working-directory: build
+        run: |
+          mkdir -p ../artifacts
+          DESTDIR=AppDir ninja install
+          cp -f ../packaging/linux/AppImage/AppRun ./AppDir/
+          chmod +x ./AppDir/AppRun
+
+          # the AppImage desktop entry uses Icon=sunshine
+          cp ../apollo.png ./sunshine.png
+
+          wget -q https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          chmod +x linuxdeploy-x86_64.AppImage
+          sudo apt-get install -y libgtk-3-dev librsvg2-dev
+          wget -q https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/master/linuxdeploy-plugin-gtk.sh
+          chmod +x linuxdeploy-plugin-gtk.sh
+          export DEPLOY_GTK_VERSION=3
+
+          ./linuxdeploy-x86_64.AppImage \
+            --appdir ./AppDir \
+            --plugin gtk \
+            --executable ./sunshine \
+            --icon-file ./sunshine.png \
+            --desktop-file "./${APP_ID}.desktop" \
+            --output appimage
+
+          mv ./*.AppImage ../artifacts/Opalla-Linux-x86_64.AppImage
+          chmod +x ../artifacts/Opalla-Linux-x86_64.AppImage
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: Opalla-Linux-${{ matrix.appimage && 'AppImage' || 'deb' }}
+          path: artifacts/
+          if-no-files-found: error
+
+  release:
+    name: GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: Opalla-*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}

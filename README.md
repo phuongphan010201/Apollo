@@ -6,6 +6,19 @@
 > [APOLLO_LL_PLAN.md](APOLLO_LL_PLAN.md). It is not an official Apollo release. Licensed under GPLv3,
 > like the projects it is based on. Wiki links below point to the upstream Apollo documentation.
 
+### Download Opalla builds
+
+GitHub Actions builds every push to `apollo-ll` (`.github/workflows/build.yml`):
+
+| Package | Where |
+|---|---|
+| Windows installer + portable zip | [Actions -> Build Opalla](https://github.com/phuongphan010201/Apollo/actions/workflows/build.yml) -> latest run -> *Artifacts* -> `Opalla-Windows-x64` |
+| Linux `.deb` (Ubuntu 24.04) and AppImage | same run -> `Opalla-Linux-deb` / `Opalla-Linux-AppImage` |
+| Android client (Artemis with the Opalla extensions) | [moonlight-android Actions -> Build APK](https://github.com/phuongphan010201/moonlight-android/actions/workflows/build.yml) -> `Artemis-Opalla-APK` (use the `arm64-v8a` APK on most phones) |
+
+Pushing a tag such as `v0.1.0` to both repositories publishes the same files as a GitHub Release.
+Artifacts need a signed-in GitHub account to download; releases don't.
+
 ### Opalla on Linux
 
 | Feature | Windows | Linux |
@@ -188,7 +201,8 @@ No real time chat support will ever be provided for Apollo and Artemis. Includin
 
 **Recommended**
 
-[Releases](https://github.com/ClassicOldSong/Apollo/releases)
+Opalla: [Releases](https://github.com/phuongphan010201/Apollo/releases) (or the CI builds described at the top).
+Upstream Apollo: [Releases](https://github.com/ClassicOldSong/Apollo/releases)
 
 ### WinGet
 
