@@ -342,6 +342,52 @@ namespace proc {
       display_device::reset_persistence();
     }
 
+#elif defined(__linux__)
+
+    // Opalla: virtual display on Linux = a headless output of the Wayland compositor (sway, Hyprland)
+    if (
+      config::video.headless_mode        // Headless mode
+      || launch_session->virtual_display // User requested virtual display
+      || _app.virtual_display            // App is configured to use virtual display
+    ) {
+      int target_fps = launch_session->fps ? launch_session->fps : 60000;
+      if (target_fps < 1000) {
+        target_fps *= 1000;
+      }
+      if (config::video.double_refreshrate) {
+        target_fps *= 2;
+      }
+
+      if (auto output = platf::vdisplay::create(render_width, render_height, target_fps)) {
+        launch_session->virtual_display = true;
+        this->virtual_display = true;
+        this->display_name = *output;
+
+        // On Linux the capture backends select outputs by index: find the new output's index.
+        // The compositor advertises it asynchronously, so give it a moment.
+        int index = -1;
+        for (int attempt = 0; attempt < 20 && index < 0; ++attempt) {
+          index = platf::vdisplay::capture_index_of(*output);
+          if (index < 0) {
+            std::this_thread::sleep_for(100ms);
+          }
+        }
+
+        if (index >= 0) {
+          config::video.output_name = std::to_string(index);
+          BOOST_LOG(info) << "Virtual Display "sv << *output << " will be captured as output "sv << index;
+        } else {
+          BOOST_LOG(warning) << "Virtual Display "sv << *output << " is not visible to the Wayland capture backend; "
+                                "set the capture method to wlr (capture = wlr)"sv;
+        }
+      } else {
+        launch_session->virtual_display = false;
+        BOOST_LOG(warning) << "Virtual Display is not available (requires a sway or Hyprland session)"sv;
+      }
+    }
+
+    display_device::configure_display(config::video, *launch_session);
+
 #else
 
     display_device::configure_display(config::video, *launch_session);
@@ -776,6 +822,13 @@ namespace proc {
         display_device::revert_configuration();
       }
 #else
+  #ifdef __linux__
+    // Opalla: remove the headless output created for this session
+    if (this->virtual_display && !display_name.empty()) {
+      platf::vdisplay::remove(display_name);
+      this->virtual_display = false;
+    }
+  #endif
     if (proc::proc.get_last_run_app_name().length() > 0 && has_run) {
       display_device::revert_configuration();
 #endif
@@ -1448,8 +1501,12 @@ namespace proc {
     }
 
     // Virtual Display entry
-  #ifdef _WIN32
+  #if defined(_WIN32) || defined(__linux__)
+    #ifdef _WIN32
     if (vDisplayDriverStatus == VDISPLAY::DRIVER_STATUS::OK) {
+    #else
+    if (platf::vdisplay::is_supported()) {
+    #endif
       proc::ctx_t ctx;
       ctx.idx = std::to_string(i);
       ctx.uuid = VIRTUAL_DISPLAY_UUID;

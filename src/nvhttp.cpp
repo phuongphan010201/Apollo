@@ -41,6 +41,8 @@
 
 #ifdef _WIN32
   #include "platform/windows/virtual_display.h"
+#elif defined(__linux__)
+  #include "platform/linux/virtual_display.h"
 #endif
 
 using namespace std::literals;
@@ -935,6 +937,12 @@ namespace nvhttp {
       if (!!(named_cert_p->perm & PERM::_all_actions)) {
         tree.put("root.VirtualDisplayDriverReady", proc::vDisplayDriverStatus == VDISPLAY::DRIVER_STATUS::OK);
       } else {
+        tree.put("root.VirtualDisplayDriverReady", true);
+      }
+    #elif defined(__linux__)
+      // Opalla: headless outputs of sway / Hyprland
+      if (platf::vdisplay::is_supported()) {
+        tree.put("root.VirtualDisplayCapable", true);
         tree.put("root.VirtualDisplayDriverReady", true);
       }
     #endif

@@ -380,9 +380,15 @@ namespace video {
     }
 
     bool reconfigure_rate(int bitrate_kbps, int framerate) override {
-      // Only FFmpeg's QSV encoder re-reads its BRC parameters at runtime (qsvenc.c: update_bitrate()).
-      // AMF and the other wrappers only read the bitrate during init, so Smart Quality recreates them.
-      if (!avcodec_ctx || !avcodec_ctx->codec || !std::string_view {avcodec_ctx->codec->name}.ends_with("_qsv")) {
+      // FFmpeg re-reads the rate control parameters at runtime for QSV (qsvenc.c: update_bitrate())
+      // and NVENC (nvenc.c: reconfig_encoder(), used on Linux; it forces an IDR frame, see
+      // rate_change_needs_idr()). AMF, VAAPI and the others only read them during init, so Smart
+      // Quality recreates those encoders instead.
+      if (!avcodec_ctx || !avcodec_ctx->codec) {
+        return false;
+      }
+      const std::string_view name {avcodec_ctx->codec->name};
+      if (!name.ends_with("_qsv") && !name.ends_with("_nvenc")) {
         return false;
       }
 
@@ -397,6 +403,10 @@ namespace video {
         avcodec_ctx->rc_buffer_size = (int) (bitrate / std::max(1, framerate));
       }
       return true;
+    }
+
+    bool rate_change_needs_idr() const override {
+      return avcodec_ctx && avcodec_ctx->codec && std::string_view {avcodec_ctx->codec->name}.ends_with("_nvenc");
     }
 
     avcodec_ctx_t avcodec_ctx;
@@ -2026,18 +2036,25 @@ namespace video {
 
       const int previous_bitrate = config.bitrate;
       config.bitrate = cmd.video_kbps;
-      if (session->reconfigure_rate(cmd.video_kbps, config.framerate)) {
-        return false;
+      const bool needs_idr = session->rate_change_needs_idr();
+      if (!needs_idr && session->reconfigure_rate(cmd.video_kbps, config.framerate)) {
+        return false;  // Free change (NVENC on Windows, QSV)
       }
 
-      // The encoder can't change on the fly (e.g. AMF): recreating it costs an IDR frame, so only
-      // do it for significant changes and not too often. Otherwise keep the old bitrate for now.
+      // Every other path costs an IDR frame: FFmpeg's NVENC reconfiguration (Linux), or recreating
+      // encoders that can't change on the fly (AMF, VAAPI). An IDR is several times larger than a
+      // P-frame, so only do it for significant changes and not too often; otherwise keep the old
+      // bitrate for now.
       const auto now = std::chrono::steady_clock::now();
       const bool significant = std::abs(cmd.video_kbps - previous_bitrate) >= previous_bitrate / 5;
       const bool allowed = !last_rate_reinit || now - *last_rate_reinit >= 3s;
       if (significant && allowed) {
         if (last_rate_reinit) {
           *last_rate_reinit = now;
+        }
+        if (needs_idr && session->reconfigure_rate(cmd.video_kbps, config.framerate)) {
+          BOOST_LOG(info) << "Smart Quality: bitrate "sv << previous_bitrate << " -> "sv << cmd.video_kbps << " kbps (encoder reconfigured with an IDR frame)"sv;
+          return false;
         }
         BOOST_LOG(info) << "Smart Quality: encoder can't change bitrate on the fly, recreating it ("sv << previous_bitrate << " -> "sv << cmd.video_kbps << " kbps)"sv;
         return true;

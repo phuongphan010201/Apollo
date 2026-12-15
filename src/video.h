@@ -228,6 +228,14 @@ namespace video {
     virtual bool reconfigure_rate(int bitrate_kbps, int framerate) {
       return false;
     }
+
+    /**
+     * @brief Whether reconfigure_rate() makes the encoder emit an IDR frame (e.g. FFmpeg's NVENC
+     *        wrapper resets the encoder). Such changes are rate limited like encoder recreation.
+     */
+    virtual bool rate_change_needs_idr() const {
+      return false;
+    }
   };
 
   // encoders

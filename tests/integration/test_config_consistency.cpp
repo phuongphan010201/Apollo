@@ -29,6 +29,7 @@ protected:
       {"Input", "input"},
       {"Audio/Video", "av"},
       {"Network", "network"},
+      {"Low Latency (Opalla)", "lowlatency"},
       {"Config Files", "files"},
       {"Advanced", "advanced"},
       {"NVIDIA NVENC Encoder", "nv"},

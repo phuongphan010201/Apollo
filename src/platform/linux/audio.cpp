@@ -3,6 +3,7 @@
  * @brief Definitions for audio control on Linux.
  */
 // standard includes
+#include <atomic>
 #include <bitset>
 #include <sstream>
 #include <thread>
@@ -14,6 +15,7 @@
 #include <pulse/simple.h>
 
 // local includes
+#include "src/audio_router.h"
 #include "src/config.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
@@ -101,6 +103,127 @@ namespace platf {
 
     return mic;
   }
+
+  /**
+   * @brief Opalla audio routing: plays the host speaker path on a real sink.
+   *
+   * The capture thread pushes 5 ms blocks into a lock-free ring; this thread feeds a low latency
+   * playback stream from it. pa_simple_write() blocks on the server's buffer, so the device clock
+   * paces the loop. Works with PulseAudio and with PipeWire (pipewire-pulse).
+   */
+  class host_render_pulse_t: public host_render_t {
+  public:
+    host_render_pulse_t(int channels, std::uint32_t sample_rate):
+        channels_ {channels},
+        sample_rate_ {sample_rate},
+        block_frames_ {std::max<std::uint32_t>(1, sample_rate / 200)},  // 5 ms
+        ring_ {sample_rate / 5, channels} {  // 200 ms of headroom, normally ~10 ms are used
+    }
+
+    ~host_render_pulse_t() override {
+      running_.store(false);
+      if (thread_.joinable()) {
+        thread_.join();
+      }
+      if (underruns_ || overflows_) {
+        BOOST_LOG(info) << "Host audio render stats: "sv << underruns_ << " underruns, "sv << overflows_ << " overflows"sv;
+      }
+    }
+
+    bool start(const std::string &sink_name, const std::uint8_t *mapping) {
+      pa_sample_spec ss {PA_SAMPLE_FLOAT32, sample_rate_, (std::uint8_t) channels_};
+      pa_channel_map pa_map;
+      pa_map.channels = channels_;
+      for (int x = 0; x < channels_; ++x) {
+        // Same channel order as the capture stream, so the samples land on the right speakers
+        pa_map.map[x] = position_mapping[mapping ? mapping[x] : x];
+      }
+
+      const auto block_bytes = std::uint32_t(block_frames_ * channels_ * sizeof(float));
+      pa_buffer_attr attr {
+        .maxlength = std::uint32_t(-1),
+        .tlength = 2 * block_bytes,  // ~10 ms queued in the server
+        .prebuf = block_bytes,
+        .minreq = block_bytes,
+        .fragsize = std::uint32_t(-1),
+      };
+
+      int status;
+      stream_.reset(pa_simple_new(nullptr, "Opalla", PA_STREAM_PLAYBACK, sink_name.empty() ? nullptr : sink_name.c_str(), "opalla-host-speakers", &ss, &pa_map, &attr, &status));
+      if (!stream_) {
+        BOOST_LOG(error) << "Host audio render: pa_simple_new() failed for ["sv << sink_name << "]: "sv << pa_strerror(status);
+        return false;
+      }
+
+      active_.store(true);
+      thread_ = std::thread {&host_render_pulse_t::run, this};
+      BOOST_LOG(info) << "Host audio render: "sv << channels_ << " ch on ["sv << sink_name << "], block "sv << block_frames_ * 1000.0 / sample_rate_ << " ms"sv;
+      return true;
+    }
+
+    void push(const float *data, std::size_t frames) override {
+      if (ring_.write(data, frames) < frames) {
+        ++overflows_;
+      }
+    }
+
+    int latency_ms() const override {
+      return latency_ms_.load(std::memory_order_relaxed);
+    }
+
+    bool active() const override {
+      return active_.load(std::memory_order_relaxed);
+    }
+
+  private:
+    void run() {
+      std::vector<float> buf(block_frames_ * channels_);
+      const std::size_t target_fill = 2 * block_frames_;
+
+      while (running_.load(std::memory_order_relaxed)) {
+        // Clock drift between the virtual sink (capture) and this sink: keep the ring near its
+        // target by dropping a single frame now and then, or resync after a stall.
+        auto fill = ring_.size_frames();
+        if (fill > target_fill * 4) {
+          ring_.skip(fill - target_fill);
+        } else if (fill > target_fill + block_frames_) {
+          ring_.skip(1);
+        }
+
+        const auto got = ring_.read(buf.data(), block_frames_);
+        if (got < block_frames_) {
+          // Not enough audio: play silence rather than stalling the stream
+          std::fill(buf.begin() + got * channels_, buf.end(), 0.0f);
+          if (got > 0) {
+            ++underruns_;
+          }
+        }
+
+        int status;
+        if (pa_simple_write(stream_.get(), buf.data(), buf.size() * sizeof(float), &status) < 0) {
+          BOOST_LOG(warning) << "Host audio render: pa_simple_write() failed: "sv << pa_strerror(status);
+          break;
+        }
+
+        const auto server_latency_us = pa_simple_get_latency(stream_.get(), &status);
+        latency_ms_.store((int) (server_latency_us / 1000 + ring_.size_frames() * 1000 / sample_rate_), std::memory_order_relaxed);
+      }
+
+      active_.store(false);
+    }
+
+    int channels_;
+    std::uint32_t sample_rate_;
+    std::uint32_t block_frames_;
+    ::audio::spsc_ring_t ring_;
+    util::safe_ptr<pa_simple, pa_simple_free> stream_;
+    std::thread thread_;
+    std::atomic<bool> running_ {true};
+    std::atomic<bool> active_ {false};
+    std::atomic<int> latency_ms_ {0};
+    std::atomic<std::uint64_t> underruns_ {0};
+    std::atomic<std::uint64_t> overflows_ {0};
+  };
 
   namespace pa {
     template<bool B, class T>
@@ -449,6 +572,13 @@ namespace platf {
         // but this happens right after the swap so the default returned by PA was not
         // the new one just set!
         auto sink_name = config::audio.sink;
+
+        // Opalla mixer mode renders the host speakers from this capture. Capturing a configured
+        // real sink would then capture our own playback (feedback loop): capture the virtual sink.
+        if (config::audio_routing.mode == "mixer"sv && requested_sink.starts_with("sink-sunshine-"sv)) {
+          sink_name = requested_sink;
+        }
+
         if (sink_name.empty()) {
           sink_name = requested_sink;
         }
@@ -462,6 +592,95 @@ namespace platf {
       bool is_sink_available(const std::string &sink) override {
         BOOST_LOG(warning) << "audio_control_t::is_sink_available() unimplemented: "sv << sink;
         return true;
+      }
+
+      // ---- Opalla audio routing ----
+
+      bool supports_host_render() const override {
+        return true;
+      }
+
+      std::unique_ptr<host_render_t> host_renderer(const std::string &sink, const std::uint8_t *mapping, int channels, std::uint32_t sample_rate) override {
+        auto renderer = std::make_unique<host_render_pulse_t>(channels, sample_rate);
+        if (!renderer->start(sink, mapping)) {
+          return nullptr;
+        }
+        return renderer;
+      }
+
+      /**
+       * @brief Restores a sink's volume and mute state when destroyed.
+       */
+      class sink_volume_guard_t: public deinit_t {
+      public:
+        sink_volume_guard_t(server_t *server, std::string sink, pa_cvolume volume, int mute):
+            server_ {server},
+            sink_ {std::move(sink)},
+            volume_ {volume},
+            mute_ {mute} {
+        }
+
+        ~sink_volume_guard_t() override {
+          server_->set_sink_volume(sink_, &volume_, mute_);
+        }
+
+      private:
+        server_t *server_;
+        std::string sink_;
+        pa_cvolume volume_;
+        int mute_;
+      };
+
+      int set_sink_volume(const std::string &sink, const pa_cvolume *volume, int mute) {
+        auto alarm = safe::make_alarm<int>();
+        op_t op {pa_context_set_sink_volume_by_name(ctx.get(), sink.c_str(), volume, success_cb, alarm.get())};
+        if (!op) {
+          return -1;
+        }
+        alarm->wait();
+
+        auto mute_alarm = safe::make_alarm<int>();
+        op_t mute_op {pa_context_set_sink_mute_by_name(ctx.get(), sink.c_str(), mute, success_cb, mute_alarm.get())};
+        if (!mute_op) {
+          return -1;
+        }
+        mute_alarm->wait();
+        return *alarm->status() || *mute_alarm->status();
+      }
+
+      std::unique_ptr<deinit_t> normalize_sink_volume(const std::string &sink) override {
+        pa_cvolume volume {};
+        int mute = 0;
+        bool found = false;
+        auto alarm = safe::make_alarm<int>();
+
+        cb_t<pa_sink_info *> sink_f = [&](ctx_t::pointer ctx, const pa_sink_info *sink_info, int eol) {
+          if (!sink_info) {
+            alarm->ring(found ? 0 : -1);
+            return;
+          }
+          volume = sink_info->volume;
+          mute = sink_info->mute;
+          found = true;
+        };
+
+        op_t op {pa_context_get_sink_info_by_name(ctx.get(), sink.c_str(), cb<pa_sink_info *>, &sink_f)};
+        if (!op) {
+          return nullptr;
+        }
+        alarm->wait();
+        if (!found || (pa_cvolume_max(&volume) >= PA_VOLUME_NORM && !mute)) {
+          return nullptr;  // Unknown sink, or nothing to change
+        }
+
+        pa_cvolume full;
+        pa_cvolume_set(&full, volume.channels, PA_VOLUME_NORM);
+        if (set_sink_volume(sink, &full, 0)) {
+          return nullptr;
+        }
+
+        BOOST_LOG(info) << "Virtual sink volume forced to 100% (was "sv << pa_cvolume_max(&volume) * 100 / PA_VOLUME_NORM << '%' << (mute ? ", muted"sv : ""sv) << ')';
+        return std::make_unique<sink_volume_guard_t>(this, sink, volume, mute);
       }
 
       int set_sink(const std::string &sink) override {

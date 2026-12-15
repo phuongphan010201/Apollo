@@ -488,6 +488,8 @@
     "sq_dynamic_fec_desc": "Raise forward error correction on random loss (no retransmission, no IDR), lower it when the link is clean.",
     "sq_fec_range": "FEC range",
     "sq_fec_range_desc": "Minimum and maximum FEC percentage used by Smart Quality.",
+    "sq_fec_min": "Minimum FEC (%)",
+    "sq_fec_max": "Maximum FEC (%)",
     "sq_adaptive_pacing": "Adaptive packet pacing",
     "sq_adaptive_pacing_desc": "Send frame bursts at ~1.1x the measured link capacity instead of 800 Mbps, so Wi-Fi access points don't overflow.",
     "sq_adaptive_preset": "Adaptive encoder preset",

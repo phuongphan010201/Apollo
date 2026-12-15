@@ -6,6 +6,29 @@
 > [APOLLO_LL_PLAN.md](APOLLO_LL_PLAN.md). It is not an official Apollo release. Licensed under GPLv3,
 > like the projects it is based on. Wiki links below point to the upstream Apollo documentation.
 
+### Opalla on Linux
+
+| Feature | Windows | Linux |
+|---|---|---|
+| Streaming (NVENC / VAAPI / QSV / software) | yes | yes |
+| Smart Quality Auto | yes (NVENC bitrate changes without IDR) | yes; NVENC/QSV change bitrate in place, NVENC with one IDR frame, VAAPI recreates the encoder (changes are rate limited) |
+| Seamless audio routing (client / host / both) | yes (virtual sink + WASAPI) | yes (PulseAudio or PipeWire through pipewire-pulse) |
+| Virtual Display | yes (SudoVDA) | sway and Hyprland only (headless outputs) |
+
+Virtual Display on Linux needs:
+
+- a **sway** or **Hyprland** session (GNOME, KDE Plasma and X11 have no headless output command),
+- the Wayland capture method: `capture = wlr` in the configuration,
+- the compositor environment in the Opalla service, otherwise it can't reach the compositor:
+
+```bash
+systemctl --user import-environment WAYLAND_DISPLAY SWAYSOCK HYPRLAND_INSTANCE_SIGNATURE
+```
+
+Opalla then creates a headless output at the client's resolution and refresh rate when a
+client asks for a virtual display (or launches the "Virtual Display" app) and removes it when
+the session ends.
+
 Opalla (Apollo) is a self-hosted desktop stream host for [Artemis(Moonlight Noir)](https://github.com/ClassicOldSong/moonlight-android). Offering low latency, native client resolution, cloud gaming server capabilities with support for AMD, Intel, and Nvidia GPUs for hardware encoding. Software encoding is also available. A web UI is provided to allow configuration and client pairing from your favorite web browser. Pair from the local server or any mobile device.
 
 Major features:

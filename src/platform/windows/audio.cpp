@@ -755,7 +755,9 @@ namespace platf::audio {
       return from_utf8(sink);
     }
 
-    std::unique_ptr<host_render_t> host_renderer(const std::string &sink, int channels, std::uint32_t sample_rate) override {
+    std::unique_ptr<host_render_t> host_renderer(const std::string &sink, const std::uint8_t *mapping, int channels, std::uint32_t sample_rate) override {
+      // WASAPI loopback delivers samples in the standard WAVEFORMATEXTENSIBLE order, which is
+      // also what the render stream expects: the Opus mapping doesn't apply here.
       return make_wasapi_host_renderer(resolve_device_id(sink), channels, sample_rate);
     }
 

@@ -443,4 +443,35 @@ namespace platf {
     return display_names;
   }
 
+  /**
+   * @brief Opalla virtual display: index (as used by display_names) of the output with this name.
+   * @return -1 if no such output is advertised.
+   */
+  int wl_display_index_by_name(const std::string &name) {
+    wl::display_t display;
+    if (display.init()) {
+      return -1;
+    }
+
+    wl::interface_t interface;
+    interface.listen(display.registry());
+    display.roundtrip();
+
+    if (!interface[wl::interface_t::XDG_OUTPUT]) {
+      return -1;
+    }
+
+    for (auto &monitor : interface.monitors) {
+      monitor->listen(interface.output_manager);
+    }
+    display.roundtrip();
+
+    for (int x = 0; x < interface.monitors.size(); ++x) {
+      if (interface.monitors[x]->name == name) {
+        return x;
+      }
+    }
+    return -1;
+  }
+
 }  // namespace platf

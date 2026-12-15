@@ -589,9 +589,10 @@ namespace platf {
     /**
      * @brief Create a low latency renderer for a host output device (Apollo-LL audio routing).
      * @param sink Device identifier as returned in `sink_t::host`.
+     * @param mapping Channel order of the captured samples (same as passed to microphone()).
      * @return `nullptr` if unsupported or if the device can't be opened.
      */
-    virtual std::unique_ptr<host_render_t> host_renderer(const std::string &sink, int channels, std::uint32_t sample_rate) {
+    virtual std::unique_ptr<host_render_t> host_renderer(const std::string &sink, const std::uint8_t *mapping, int channels, std::uint32_t sample_rate) {
       return nullptr;
     }
 

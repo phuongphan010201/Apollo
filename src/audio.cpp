@@ -180,7 +180,11 @@ namespace audio {
       }
 
       // Never render into the virtual sink itself: that would be a feedback loop
-      if (ref->sink.null->stereo.ends_with(host_render_device)) {
+      const auto &null = *ref->sink.null;
+      const auto is_virtual = [&](const std::string &name) {
+        return !host_render_device.empty() && name.ends_with(host_render_device);
+      };
+      if (is_virtual(null.stereo) || is_virtual(null.surround51) || is_virtual(null.surround71)) {
         BOOST_LOG(warning) << "Audio routing: the default device is the virtual sink, host speakers disabled"sv;
         host_render_device.clear();
       }
@@ -233,7 +237,7 @@ namespace audio {
     std::unique_ptr<platf::deinit_t> sink_volume_guard;
     const bool render_owner = mixer && !ref->host_render_flag->exchange(true);
     if (render_owner) {
-      host_render = control->host_renderer(host_render_device, stream.channelCount, stream.sampleRate);
+      host_render = control->host_renderer(host_render_device, stream.mapping, stream.channelCount, stream.sampleRate);
       if (!host_render) {
         BOOST_LOG(warning) << "Audio routing: couldn't open the host speakers, only the client will play audio"sv;
       }
