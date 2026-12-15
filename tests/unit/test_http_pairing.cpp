@@ -5,6 +5,11 @@
 
 #include "../tests_common.h"
 
+#include <filesystem>
+#include <fstream>
+
+#include <src/config.h>
+#include <src/httpcommon.h>
 #include <src/nvhttp.h>
 
 using namespace nvhttp;
@@ -76,7 +81,57 @@ X4wnh1bwdiidqpcgyuKossLOPxbS786WmsesaAWPnpoY6M8aija+ALwNNuWWmyMg
 9SVDV76xJzM36Uq7Kg3QJYTlY04WmPIdJHkCtXWf9g==
 -----END CERTIFICATE-----)";
 
-struct PairingTest: testing::TestWithParam<std::tuple<pairing_input, pairing_output>> {};
+/**
+ * A successful pairing authorizes the client through `add_authorized_client()`, which saves the
+ * paired devices to `config::nvhttp.file_state` and loads them back. Each test therefore gets its
+ * own temporary state file and a valid host unique id (`load_state()` parses it as a UUID), and
+ * starts and ends with no paired clients.
+ */
+struct PairingTest: testing::TestWithParam<std::tuple<pairing_input, pairing_output>> {
+protected:
+  void SetUp() override {
+    original_file_state = config::nvhttp.file_state;
+    original_fresh_state = config::sunshine.flags[config::flag::FRESH_STATE];
+    original_unique_id = http::unique_id;
+    original_uuid = http::uuid;
+
+    state_file = std::filesystem::temp_directory_path() / ("test_http_pairing_" + uuid_util::uuid_t::generate().string() + ".json");
+    config::nvhttp.file_state = state_file.string();
+    config::sunshine.flags[config::flag::FRESH_STATE] = false;
+    http::uuid = uuid_util::uuid_t::generate();
+    http::unique_id = http::uuid.string();
+
+    erase_all_clients();
+  }
+
+  void TearDown() override {
+    erase_all_clients();
+
+    std::error_code ec;
+    std::filesystem::remove(state_file, ec);
+
+    config::nvhttp.file_state = original_file_state;
+    config::sunshine.flags[config::flag::FRESH_STATE] = original_fresh_state;
+    http::unique_id = original_unique_id;
+    http::uuid = original_uuid;
+  }
+
+  /**
+   * @brief The paired devices the host has persisted.
+   */
+  nlohmann::json stored_devices() const {
+    std::ifstream in(state_file);
+    return nlohmann::json::parse(in).at("root").at("named_devices");
+  }
+
+  std::filesystem::path state_file;
+
+private:
+  std::string original_file_state;
+  bool original_fresh_state {};
+  std::string original_unique_id;
+  uuid_util::uuid_t original_uuid {};
+};
 
 TEST_P(PairingTest, Run) {
   auto [input, expected] = GetParam();
@@ -109,22 +164,18 @@ TEST_P(PairingTest, Run) {
 
   // phase 4
   auto input_client_cert = input.session->client.cert;  // Will be moved
-  auto add_cert = std::make_shared<safe::queue_t<crypto::x509_t>>(30);
-  clientpairingsecret(*input.session, add_cert, tree, input.client_pairing_secret);
+  auto input_client_name = input.session->client.name;
+  clientpairingsecret(*input.session, tree, input.client_pairing_secret);
   ASSERT_EQ(tree.get<int>("root.paired") == 1, expected.phase_4_success);
 
-  // Check that we actually added the input client certificate to `add_cert`
+  // Check that exactly the input client certificate was authorized, and nothing on failure
+  auto devices = stored_devices();
   if (expected.phase_4_success) {
-    ASSERT_EQ(add_cert->peek(), true);
-    auto cert = add_cert->pop();
-    char added_subject_name[256];
-    X509_NAME_oneline(X509_get_subject_name(cert.get()), added_subject_name, sizeof(added_subject_name));
-
-    auto input_cert = crypto::x509(input_client_cert);
-    char original_suject_name[256];
-    X509_NAME_oneline(X509_get_subject_name(input_cert.get()), original_suject_name, sizeof(original_suject_name));
-
-    ASSERT_EQ(std::string(added_subject_name), std::string(original_suject_name));
+    ASSERT_EQ(devices.size(), 1u);
+    ASSERT_EQ(devices[0].at("name").get<std::string>(), input_client_name);
+    ASSERT_EQ(devices[0].at("cert").get<std::string>(), input_client_cert);
+  } else {
+    ASSERT_TRUE(devices.empty());
   }
 }
 
@@ -252,8 +303,7 @@ TEST(PairingTest, OutOfOrderCalls) {
   serverchallengeresp(sess, tree, "test");
   ASSERT_FALSE(tree.get<int>("root.paired") == 1);
 
-  auto add_cert = std::make_shared<safe::queue_t<crypto::x509_t>>(30);
-  clientpairingsecret(sess, add_cert, tree, "test");
+  clientpairingsecret(sess, tree, "test");
   ASSERT_FALSE(tree.get<int>("root.paired") == 1);
 
   // This should work, it's the first time we call it
