@@ -23,7 +23,9 @@ for log in $(ls -t "$dir"/*.log 2>/dev/null | head -n 2); do
   name=$(basename "$log")
   grep -n -i -E '(^|[^a-z_])(errors?|fatal|undefined reference|cannot find|could not|not found|no such file)([^a-z_]|$)|failed' "$log" \
     | grep -v -i -E 'warning|-Werror|error_code|errors? *= *0' \
-    | tail -n 30 | emit "$name: error lines"
-  tail -n 40 "$log" | emit "$name: last lines"
+    | cut -c1-300 | tail -n 40 | emit "$name: error lines"
+  tail -n 40 "$log" | cut -c1-300 | emit "$name: last lines"
 done
+
+df -h 2>/dev/null | emit "disk usage"
 exit 0

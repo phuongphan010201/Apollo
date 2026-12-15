@@ -179,7 +179,8 @@ jobs:
           set -eo pipefail
           exec > >(tee -a ci-logs/windows-build.log) 2>&1
           export PATH="$PATH:$(cygpath -u "$NODE_DIR")"
-          ninja -C build
+          # -k 0: report every failing file in one run, not just the first
+          ninja -C build -k 0
 
       - name: Package
         run: |
@@ -197,7 +198,7 @@ jobs:
       - name: Report failure log
         if: failure()
         shell: bash
-        run: ./.github/report-failure-log.sh ci-logs
+        run: bash .github/report-failure-log.sh ci-logs
 
       - name: Upload packages
         uses: actions/upload-artifact@v4
@@ -226,16 +227,16 @@ jobs:
     env:
       APP_ID: dev.lizardbyte.app.Sunshine
     steps:
-      # CUDA + build tree need more than the default free space.
-      - name: Maximize build space
-        uses: easimon/maximize-build-space@v10
-        with:
-          root-reserve-mb: 30720
-          remove-dotnet: 'true'
-          remove-android: 'true'
-          remove-haskell: 'true'
-          remove-codeql: 'true'
-          remove-docker-images: 'true'
+      # CUDA (~8 GB unpacked) + the build tree need more than the default
+      # free space; drop preinstalled toolchains this build never uses.
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/powershell \
+            /usr/local/share/chromium /opt/microsoft/msedge /opt/google/chrome
+          sudo docker image prune --all --force > /dev/null 2>&1 || true
+          df -h /
 
       - name: Checkout
         uses: actions/checkout@v4
@@ -340,7 +341,7 @@ jobs:
       - name: Report failure log
         if: failure()
         shell: bash
-        run: ./.github/report-failure-log.sh ci-logs
+        run: bash .github/report-failure-log.sh ci-logs
 
       - name: Upload packages
         uses: actions/upload-artifact@v4
