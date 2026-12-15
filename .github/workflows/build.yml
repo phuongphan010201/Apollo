@@ -315,8 +315,10 @@ jobs:
           cp -f ../packaging/linux/AppImage/AppRun ./AppDir/
           chmod +x ./AppDir/AppRun
 
-          # the AppImage desktop entry uses Icon=sunshine
-          cp ../apollo.png ./sunshine.png
+          # the AppImage desktop entry uses Icon=sunshine; linuxdeploy only
+          # accepts standard icon sizes (apollo.png is 1024x1024)
+          sudo apt-get install -y imagemagick
+          convert ../apollo.png -resize 256x256 ./sunshine.png
 
           wget -q https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
           chmod +x linuxdeploy-x86_64.AppImage
